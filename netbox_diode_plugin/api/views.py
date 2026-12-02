@@ -79,6 +79,10 @@ def _sanitize_for_log(value, max_len=200):
     return s.replace("\n", "").replace("\r", "")[:max_len]
 
 
+# Status reported for a default branch that is set but no longer exists. It is
+# not a netbox-branching status.
+DEFAULT_BRANCH_MISSING = "missing"
+
 # Try to import Branch model and the active branch at module level
 Branch = None
 active_branch = None
@@ -736,23 +740,28 @@ class GetDefaultBranchView(views.APIView):
     permission_classes = [IsAuthenticated, require_scopes(SCOPE_NETBOX_READ)]
 
     def get(self, request, *args, **kwargs):
-        """Get default branch from settings."""
-        branch_data = None
+        """
+        Get the default branch from settings.
 
-        # Check for default branch in settings
-        if Branch is not None:
-            try:
-                from netbox_diode_plugin.models import Setting
-                settings = Setting.objects.first()
-                if settings and settings.branch:
-                    branch_data = {
-                        "id": settings.branch.schema_id,
-                        "name": settings.branch.name
-                    }
-                    logger.debug(
-                        f"Default branch from settings: {settings.branch.name} ({settings.branch.schema_id})"
-                    )
-            except Exception as e:
-                logger.warning(f"Could not retrieve default branch from settings: {e}")
+        Returns {"branch": null} when no default branch is set or branching is
+        not installed. A default branch that no longer exists is reported with
+        status "missing" and no id, so the caller can refuse to plan instead of
+        falling back to main. Any other error is not caught: the caller keeps
+        the last value it fetched.
+        """
+        if Branch is None:
+            return Response({"branch": None})
 
-        return Response({"branch": branch_data})
+        from netbox_diode_plugin.models import Setting
+
+        settings = Setting.objects.first()
+        if not settings or not settings.branch_id:
+            return Response({"branch": None})
+
+        try:
+            branch = Branch.objects.get(id=settings.branch_id)
+        except Branch.DoesNotExist:
+            logger.warning("default branch %s does not exist", settings.branch_id)
+            return Response({"branch": {"id": None, "name": None, "status": DEFAULT_BRANCH_MISSING}})
+
+        return Response({"branch": {"id": branch.schema_id, "name": branch.name, "status": branch.status}})
