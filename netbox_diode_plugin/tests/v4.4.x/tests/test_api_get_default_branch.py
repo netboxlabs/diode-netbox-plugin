@@ -6,6 +6,7 @@ import logging
 from types import SimpleNamespace
 from unittest import mock
 
+from django.apps import apps
 from rest_framework import status
 from utilities.testing import APITestCase
 
@@ -99,58 +100,66 @@ class GetDefaultBranchViewTestCase(APITestCase):
         self.assertIn("branch", response.json())
         self.assertIsNone(response.json()["branch"])
 
+    def _require_branching(self):
+        if not apps.is_installed("netbox_branching"):
+            self.skipTest("netbox_branching plugin not installed")
+        from netbox_branching.models import Branch
+        return Branch
+
+    def _set_default_branch(self, branch_id):
+        # A data migration creates the singleton Setting row; replace it.
+        Setting.objects.all().delete()
+        Setting.objects.create(diode_target="grpc://localhost:8080/diode", branch_id=branch_id)
+
     def test_get_default_branch_with_branching_plugin_and_branch_set(self):
-        """Test response when branching plugin is installed and branch is set."""
-        # Create a mock Branch object
-        mock_branch = mock.Mock()
-        mock_branch.schema_id = "branch-123"
-        mock_branch.name = "main"
-        mock_branch.id = 1
+        """Test that a default branch is reported with its schema id, name and status."""
+        Branch = self._require_branching()
+        branch = Branch.objects.create(name="default-branch")
+        self._set_default_branch(branch.id)
 
-        # Create a setting with branch_id
-        Setting.objects.create(
-            diode_target="grpc://localhost:8080/diode",
-            branch_id=1
+        response = self.client.get(self.url, **self.authorization_header)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.json()["branch"],
+            {"id": branch.schema_id, "name": "default-branch", "status": branch.status},
         )
 
-        # Mock the Branch model and query
-        mock_branch_model = mock.Mock()
-        mock_branch_model.objects.get.return_value = mock_branch
+    def test_get_default_branch_not_ready(self):
+        """Test that a default branch which is not ready is reported with its status."""
+        Branch = self._require_branching()
+        branch = Branch.objects.create(name="merged-branch")
+        Branch.objects.filter(pk=branch.pk).update(status="merged")
+        self._set_default_branch(branch.id)
 
-        with mock.patch('netbox_diode_plugin.api.views.Branch', mock_branch_model):
-            with mock.patch.object(Setting, 'branch', new_callable=mock.PropertyMock) as mock_branch_property:
-                mock_branch_property.return_value = mock_branch
+        response = self.client.get(self.url, **self.authorization_header)
 
-                response = self.client.get(self.url, **self.authorization_header)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["branch"]["id"], branch.schema_id)
+        self.assertEqual(response.json()["branch"]["status"], "merged")
 
-                self.assertEqual(response.status_code, status.HTTP_200_OK)
-                self.assertIn("branch", response.json())
-                self.assertIsNotNone(response.json()["branch"])
-                self.assertEqual(response.json()["branch"]["id"], "branch-123")
-                self.assertEqual(response.json()["branch"]["name"], "main")
+    def test_get_default_branch_deleted(self):
+        """Test that a deleted default branch is reported as missing, not as no branch."""
+        Branch = self._require_branching()
+        branch = Branch.objects.create(name="deleted-branch")
+        self._set_default_branch(branch.id)
+        Branch.objects.filter(pk=branch.pk).delete()
 
-    def test_get_default_branch_exception_handling(self):
-        """Test that exceptions during branch retrieval are handled gracefully."""
-        # Create a setting with branch_id
-        Setting.objects.create(
-            diode_target="grpc://localhost:8080/diode",
-            branch_id=1
-        )
+        response = self.client.get(self.url, **self.authorization_header)
 
-        # Mock Branch model to exist but raise exception on query
-        mock_branch_model = mock.Mock()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["branch"], {"id": None, "name": None, "status": "missing"})
 
-        with mock.patch('netbox_diode_plugin.api.views.Branch', mock_branch_model):
-            with mock.patch.object(Setting, 'branch', new_callable=mock.PropertyMock) as mock_branch_property:
-                # Simulate an exception when accessing the branch property
-                mock_branch_property.side_effect = Exception("Database error")
+    def test_get_default_branch_lookup_error(self):
+        """Test that an unexpected error is not reported as no branch, which callers read as main."""
+        Branch = self._require_branching()
+        self._set_default_branch(1)
+        self.client.raise_request_exception = False
 
-                response = self.client.get(self.url, **self.authorization_header)
+        with mock.patch.object(Branch.objects, "get", side_effect=RuntimeError("database error")):
+            response = self.client.get(self.url, **self.authorization_header)
 
-                # Should return 200 with null branch due to exception handling
-                self.assertEqual(response.status_code, status.HTTP_200_OK)
-                self.assertIn("branch", response.json())
-                self.assertIsNone(response.json()["branch"])
+        self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     def test_get_default_branch_with_valid_authentication(self):
         """Test that authenticated requests with proper scope are successful."""
