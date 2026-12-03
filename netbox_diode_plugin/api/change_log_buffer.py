@@ -77,7 +77,7 @@ from core.models import ObjectChange
 from core.signals import handle_changed_object as _original_handler
 from django.contrib.contenttypes.models import ContentType
 from django.core import serializers as dj_serializers
-from django.db import transaction
+from django.db import DEFAULT_DB_ALIAS, transaction
 from django.db.models.signals import m2m_changed, post_save
 from extras.events import enqueue_event
 from extras.models import Tag
@@ -429,16 +429,28 @@ def _flush_objectchanges(objectchanges):
 
     _enrich_m2m(objectchanges)
     _enrich_tags(objectchanges)
-    created = ObjectChange.objects.bulk_create(objectchanges)
-    for obj in created:
-        post_save.send(
-            sender=ObjectChange,
-            instance=obj,
-            created=True,
-            update_fields=None,
-            raw=False,
-            using=obj._state.db,
-        )
+
+    # Each row was built against the database of the object it records,
+    # which is a branch's schema when netbox-branching has a branch active
+    # (``ObjectChange.save()`` honours that). ``bulk_create`` on the default
+    # manager ignores it and would write every row to main, leaving the
+    # branch with objects but no changes to merge. Write each group to the
+    # database its rows belong to.
+    by_db: dict[str, list] = defaultdict(list)
+    for oc in objectchanges:
+        by_db[oc._state.db or DEFAULT_DB_ALIAS].append(oc)
+
+    for db, rows in by_db.items():
+        created = ObjectChange.objects.using(db).bulk_create(rows)
+        for obj in created:
+            post_save.send(
+                sender=ObjectChange,
+                instance=obj,
+                created=True,
+                update_fields=None,
+                raw=False,
+                using=obj._state.db,
+            )
 
 
 @contextmanager
