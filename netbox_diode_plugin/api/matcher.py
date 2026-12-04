@@ -2790,6 +2790,7 @@ def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
 
     Data should be a (flattened) dictionary of field values.
     This ignores any fields that start with an underscore.
+    A list keeps its order: the same items in another order are another value.
     """
     if data is None:
         return None
@@ -2801,7 +2802,7 @@ def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
                 continue
             values.append(k)
             if isinstance(v, list | tuple):
-                values.extend(sorted(_as_tuples(v)))
+                values.append(_as_tuples(v))
             elif isinstance(v, dict):
                 values.append(_fingerprint_all(v))
             else:
@@ -2813,10 +2814,16 @@ def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
         raise
 
 def _as_tuples(vs):
-    if isinstance(vs, list):
+    """
+    Returns a hashable form of a value.
+
+    A list keeps its order. A dict is sorted by key, because key order never matters.
+    Nothing compares two items of a list, so a list may mix value types.
+    """
+    if isinstance(vs, list | tuple):
         return tuple(_as_tuples(v) for v in vs)
     if isinstance(vs, dict):
-        return tuple((k, _as_tuples(v)) for k, v in vs.items())
+        return tuple((k, _as_tuples(vs[k])) for k in sorted(vs))
     return vs
 
 def fingerprints(data: dict, object_type: str) -> list[str]:
