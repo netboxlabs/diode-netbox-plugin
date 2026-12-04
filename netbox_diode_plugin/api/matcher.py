@@ -2801,7 +2801,8 @@ def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
                 continue
             values.append(k)
             if isinstance(v, list | tuple):
-                values.extend(sorted(_as_tuples(v)))
+                # repr orders any mix of value types; plain sorted() raises on 5 vs "".
+                values.extend(sorted(_as_tuples(v), key=repr))
             elif isinstance(v, dict):
                 values.append(_fingerprint_all(v))
             else:
