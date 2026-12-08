@@ -118,6 +118,12 @@ class NetBoxDiodePluginConfig(PluginConfig):
         # entity would otherwise fail. Setting >0 retries the apply
         # with small jittered backoff. Set to 0 to disable retries.
         "apply_deadlock_max_retries": 2,
+
+        # device_config_handler: dotted path of the callable, provided by a
+        # config store plugin, that stores the configs device-configs/
+        # receives. Unset, the endpoint answers no_handler and stores nothing.
+        # Set it only where that plugin is installed.
+        "device_config_handler": None,
     }
 
     def ready(self):
