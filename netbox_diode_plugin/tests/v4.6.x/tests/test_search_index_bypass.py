@@ -3,6 +3,8 @@
 """Diode NetBox Plugin - Tests for the search-index bypass."""
 
 import importlib
+import sys
+from unittest import mock
 
 from dcim.models import Site
 from django.conf import settings
@@ -21,6 +23,15 @@ def _plugins_config_with_bypass():
         "apply_bypass_search_indexing": True,
     }
     return plugins_config
+
+
+class _SearchSignalsMissingADependency:
+    """Import finder: netbox.search.signals exists but one of its own imports is missing."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        # Any other module: no spec, so the next finder on sys.meta_path handles it.
+        if fullname == "netbox.search.signals":
+            raise ModuleNotFoundError("No module named 'missing_dependency'", name="missing_dependency")
 
 
 class SearchIndexBypassTestCase(TestCase):
@@ -65,6 +76,23 @@ class SearchIndexBypassTestCase(TestCase):
     def test_missing_netbox_receiver_logs_a_warning_and_wraps_nothing(self):
         """With NetBox's search receiver gone, enabling the bypass warns and indexes nothing."""
         post_save.disconnect(search_index_bypass._guarded_handler)
-        with self.assertLogs(search_index_bypass.logger, "WARNING"):
+        with self.assertLogs(search_index_bypass.logger, "WARNING") as logs:
             self._reload_with_bypass()
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:netbox_diode_plugin.api.search_index_bypass:"
+                "apply_bypass_search_indexing is enabled, but NetBox's search caching "
+                "receiver is not connected to post_save; the bypass has no effect."
+            ],
+        )
         self.assertFalse(self._create_site_and_check_indexed("unindexed-site"))
+
+    def test_import_error_inside_netbox_search_signals_is_raised(self):
+        """A dependency missing inside netbox.search.signals fails the import; no silent fallback."""
+        finders = [_SearchSignalsMissingADependency(), *sys.meta_path]
+        with mock.patch.dict(sys.modules), mock.patch.object(sys, "meta_path", finders):
+            sys.modules.pop("netbox.search.signals", None)
+            with self.assertRaises(ModuleNotFoundError) as raised:
+                self._reload_with_bypass()
+        self.assertEqual(raised.exception.name, "missing_dependency")
