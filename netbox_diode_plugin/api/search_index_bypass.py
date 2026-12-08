@@ -67,7 +67,9 @@ _enabled = bool(get_plugin_config("netbox_diode_plugin", "apply_bypass_search_in
 try:
     # NetBox >= 4.7 connects this wrapper, not the backend's bound method.
     from netbox.search.signals import caching_handler as _original_handler
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "netbox.search.signals":
+        raise
     # NetBox < 4.7 connects the bound method when netbox.search.backends
     # is imported. Django's _make_id keys bound methods on
     # (id(self), id(func)), so disconnecting a fresh bound method matches.
