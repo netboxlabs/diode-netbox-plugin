@@ -2784,7 +2784,7 @@ def _get_refs(expr) -> set[str]:
         logger.warning(f"Unhandled expression type for _get_refs: {type(expr)}")
     return refs
 
-def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
+def _fingerprint_all(data: dict, object_type: str|None = None) -> int|None:
     """
     Returns a fingerprint of the data based on all fields.
 
