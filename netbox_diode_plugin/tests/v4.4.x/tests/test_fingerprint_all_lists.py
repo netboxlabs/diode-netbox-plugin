@@ -55,6 +55,13 @@ class FingerprintAllListsTestCase(SimpleTestCase):
             _fingerprint_all(_site(reordered), "dcim.site"),
         )
 
+    def test_tuple_fingerprints_like_the_same_list(self):
+        """A tuple is a list: a tuple of dicts fingerprints like the list of the same dicts."""
+        self.assertEqual(
+            _fingerprint_all({"files": tuple(SYSLOG_FILES)}, "dcim.site"),
+            _fingerprint_all({"files": SYSLOG_FILES}, "dcim.site"),
+        )
+
 
 class PlanSiteWithMixedListTestCase(APITestCase):
     """Planning a site whose JSON custom field holds a list that mixes value types."""
