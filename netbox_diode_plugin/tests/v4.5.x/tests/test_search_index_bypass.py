@@ -37,6 +37,9 @@ class SearchIndexBypassTestCase(TestCase):
             importlib.reload(search_index_bypass)
 
         self.addCleanup(restore)
+        self._reload_with_bypass()
+
+    def _reload_with_bypass(self):
         with override_settings(PLUGINS_CONFIG=_plugins_config_with_bypass()):
             importlib.reload(search_index_bypass)
 
@@ -58,3 +61,10 @@ class SearchIndexBypassTestCase(TestCase):
     def test_save_outside_bypass_is_indexed(self):
         """A save outside bypass_search_indexing() is still indexed."""
         self.assertTrue(self._create_site_and_check_indexed("indexed-site"))
+
+    def test_missing_netbox_receiver_logs_a_warning_and_wraps_nothing(self):
+        """With NetBox's search receiver gone, enabling the bypass warns and indexes nothing."""
+        post_save.disconnect(search_index_bypass._guarded_handler)
+        with self.assertLogs(search_index_bypass.logger, "WARNING"):
+            self._reload_with_bypass()
+        self.assertFalse(self._create_site_and_check_indexed("unindexed-site"))
