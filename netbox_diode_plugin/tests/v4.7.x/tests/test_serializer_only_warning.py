@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest import mock
 
-from circuits.models import Circuit
+from dcim.models import Module
 from utilities.testing import APITestCase
 
 from netbox_diode_plugin.api.authentication import DiodeOAuth2Authentication
@@ -30,16 +30,31 @@ class SerializerOnlyWarningE2ETests(APITestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def test_circuit_assignments_warns_specifically_and_applies(self):
-        """Assignments is dropped with the specific message; the circuit lands."""
+    def test_module_replicate_components_warns_specifically_and_applies(self):
+        """
+        A create-time option is dropped with the specific message; the module lands.
+
+        The option is a module's because that one is serializer-only on every
+        NetBox this tree runs on: circuits.circuit.assignments stopped being
+        writable in NetBox 4.7.3, which makes it an ordinary stale wire there.
+        """
+        device = {
+            "name": "so-dev-2",
+            "device_type": {
+                "model": "so-dtype-2",
+                "manufacturer": {"name": "so-manu-2"},
+            },
+            "role": {"name": "so-role-2"},
+            "site": {"name": "so-site-2"},
+        }
         payload = {
             "timestamp": 1,
-            "object_type": "circuits.circuit",
-            "entity": {"circuit": {
-                "cid": "so-circ-1",
-                "provider": {"name": "so-prov"},
-                "type": {"name": "so-ctype"},
-                "assignments": [{"id": 1}],
+            "object_type": "dcim.module",
+            "entity": {"module": {
+                "device": device,
+                "module_bay": {"name": "so-bay-2", "device": device},
+                "module_type": {"model": "so-mtype-2", "manufacturer": {"name": "so-manu-2"}},
+                "replicate_components": False,
             }},
         }
         r1 = self.client.post(self.diff_url, data=payload, format="json", **self.auth)
@@ -48,7 +63,7 @@ class SerializerOnlyWarningE2ETests(APITestCase):
         self.assertIn(SERIALIZER_ONLY_FIELD_WARNING, str(cs.get("warnings")))
         r2 = self.client.post(self.apply_url, data=cs, format="json", **self.auth)
         self.assertEqual(r2.status_code, 200)
-        self.assertTrue(Circuit.objects.filter(cid="so-circ-1").exists())
+        self.assertTrue(Module.objects.filter(device__name="so-dev-2").exists())
 
     def test_unknown_stale_wire_keeps_generic_warning(self):
         """A version-stale wire (dcim.frontport.rear_port, not serializer-only) keeps the generic text."""

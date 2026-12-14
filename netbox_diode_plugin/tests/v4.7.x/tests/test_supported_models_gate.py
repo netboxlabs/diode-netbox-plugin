@@ -1,7 +1,8 @@
 """Unit tests for the serializer-aware supported-models gate."""
+from circuits.models import Circuit
 from django.test import TestCase
 
-from netbox_diode_plugin.api.supported_models import extract_supported_models
+from netbox_diode_plugin.api.supported_models import extract_supported_models, get_serializer_for_model
 from netbox_diode_plugin.api.transformer import _REVERSE_SIDE_PARENT_FK
 
 
@@ -35,9 +36,20 @@ class SerializerAwareGateTests(TestCase):
         """Writable serializer fields with no model field are set aside."""
         self.assertIn("adopt_components", self.supported["dcim.module"]["serializer_only_fields"])
         self.assertIn("replicate_components", self.supported["dcim.module"]["serializer_only_fields"])
-        self.assertIn("assignments", self.supported["circuits.circuit"]["serializer_only_fields"])
         self.assertIn("a_terminations", self.supported["dcim.cable"]["serializer_only_fields"])
         self.assertIn("b_terminations", self.supported["dcim.cable"]["serializer_only_fields"])
+
+    def test_circuit_assignments_follows_the_serializer(self):
+        """
+        circuits.circuit.assignments is serializer-only only while NetBox writes it.
+
+        NetBox 4.7.3 made the serializer field read-only, so from there on it is
+        a stale wire like any other.
+        """
+        circuit = self.supported["circuits.circuit"]
+        writable = not get_serializer_for_model(Circuit)().get_fields()["assignments"].read_only
+        self.assertEqual("assignments" in circuit["serializer_only_fields"], writable)
+        self.assertNotIn("assignments", circuit["fields"])
 
     def test_reverse_side_fields_stay_supported(self):
         """
