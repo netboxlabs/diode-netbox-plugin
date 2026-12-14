@@ -172,6 +172,19 @@ class ConfigContextIngestTestCase(APITestCase):
         cc = ConfigContext.objects.get(name=CC_NAME)
         self.assertEqual(sorted(cc.tags.values_list("slug", flat=True)), ["cc-other", "cc-tag"])
 
+    def test_unknown_tag_pk_is_a_tags_field_error(self):
+        """A tag pk with no tag behind it is rejected as a field error on ``tags``; nothing is created."""
+        change_set = self._diff(self._entity())
+        change = next(c for c in change_set["changes"] if c["object_type"] == "extras.configcontext")
+        change["data"]["tags"] = [self.tag.pk, 999999]
+
+        response = self.client.post(self.apply_url, data=change_set, format="json", **self.authorization_header)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.json())
+        tag_errors = response.json()["errors"]["extras.configcontext"]["tags"]
+        self.assertTrue(any("999999" in str(e) for e in tag_errors), tag_errors)
+        self.assertFalse(ConfigContext.objects.filter(name=CC_NAME).exists())
+
     def test_bulk_plan_apply_creates_then_converges(self):
         """bulk-plan-apply creates the ConfigContext, then plans nothing for the same entity."""
 

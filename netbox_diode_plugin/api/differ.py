@@ -245,14 +245,8 @@ _CREATE_PRESERVED_NULL_KEYS = {
 }
 
 
-def clean_diff_data(data: dict, exclude_empty_values: bool = True, opaque_keys: frozenset = frozenset()) -> dict:
-    """
-    Clean diff data by removing null values.
-
-    The values of ``opaque_keys`` are JSON documents (e.g. a config context's
-    ``data``): an empty value there drops the whole field, but the cleaning never
-    descends into one, so the document keeps its own empty values.
-    """
+def clean_diff_data(data: dict, exclude_empty_values: bool = True) -> dict:
+    """Clean diff data by removing null values."""
     result = {}
     for k, v in data.items():
         if exclude_empty_values:
@@ -263,11 +257,24 @@ def clean_diff_data(data: dict, exclude_empty_values: bool = True, opaque_keys: 
             if isinstance(v, dict):
                 if len(v) == 0:
                     continue
-                if k not in opaque_keys:
-                    v = clean_diff_data(v, exclude_empty_values)
+                v = clean_diff_data(v, exclude_empty_values)
             if isinstance(v, str) and v == "":
                 continue
         result[k] = v
+    return result
+
+
+def _clean_keeping_documents(data: dict, exclude_empty_values: bool, opaque_keys: frozenset) -> dict:
+    """
+    Clean diff data like ``clean_diff_data``, keeping JSON documents as sent.
+
+    The values of ``opaque_keys`` are JSON documents (e.g. a config context's
+    ``data``): an empty value there drops the whole field, but the cleaning never
+    descends into one, so the document keeps its own empty values.
+    """
+    result = clean_diff_data(data, exclude_empty_values=exclude_empty_values)
+    for k in result.keys() & opaque_keys:
+        result[k] = data[k]
     return result
 
 
@@ -333,7 +340,7 @@ def diff_to_change(
 
 def _tidy(data: dict, exclude_empty_values: bool = True, opaque_keys: frozenset = frozenset()) -> dict:
     return sort_dict_recursively(
-        clean_diff_data(data, exclude_empty_values=exclude_empty_values, opaque_keys=opaque_keys)
+        _clean_keeping_documents(data, exclude_empty_values=exclude_empty_values, opaque_keys=opaque_keys)
     )
 
 def sort_dict_recursively(d):

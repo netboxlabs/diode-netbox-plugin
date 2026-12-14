@@ -1544,7 +1544,11 @@ def _tags_as_slugs_for_serializer(object_type: str, data: dict) -> None:
     if object_type not in SLUG_TAG_TYPES or not isinstance(tags, list):
         return
     slugs = dict(Tag.objects.filter(pk__in=[t for t in tags if isinstance(t, int)]).values_list("pk", "slug"))
-    data["tags"] = [slugs.get(t, t) if isinstance(t, int) else t for t in tags]
+    data["tags"] = [_tag_as_slug(t, slugs) for t in tags]
+
+def _tag_as_slug(tag, slugs: dict):
+    """A tag pk becomes its slug when one exists; anything else passes through unchanged."""
+    return slugs.get(tag, tag) if isinstance(tag, int) else tag
 
 def _validate_change_set(change_set: ChangeSet):
     if not change_set.id:
