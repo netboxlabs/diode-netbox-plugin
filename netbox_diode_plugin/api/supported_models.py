@@ -19,6 +19,14 @@ from .plugin_utils import legal_fields, legal_object_types
 
 logger = logging.getLogger(__name__)
 
+# Reverse-side relations Diode ingests whether or not NetBox's serializer writes
+# them: the nested object's own forward FK is what persists the relation (see
+# transformer._REVERSE_SIDE_PARENT_FK). NetBox 4.7.3 made the serializer side of
+# dcim.modulebay.installed_module read-only, which says nothing about that.
+_REVERSE_SIDE_FIELDS = {
+    "dcim.modulebay": frozenset(["installed_module"]),
+}
+
 
 @cache
 def extract_supported_models() -> dict[str, dict]:
@@ -69,6 +77,7 @@ def _get_model_fields(model_class) -> tuple[dict, set]:
     warning instead of silently dropped.
     """
     legal = legal_fields(model_class)
+    reverse_side = _REVERSE_SIDE_FIELDS.get(model_class._meta.label_lower, frozenset())
 
     try:
         serializer_fields = get_serializer_for_model(model_class)().get_fields()
@@ -93,7 +102,7 @@ def _get_model_fields(model_class) -> tuple[dict, set]:
             # owned end-to-end by the dedicated custom-fields path
             continue
         field = serializer_fields.get(wire_name)
-        if field is None or field.read_only:
+        if field is None or (field.read_only and wire_name not in reverse_side):
             # not writable on this NetBox version (stale union entry)
             continue
         source = field.source or wire_name

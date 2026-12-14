@@ -2,6 +2,7 @@
 from django.test import TestCase
 
 from netbox_diode_plugin.api.supported_models import extract_supported_models
+from netbox_diode_plugin.api.transformer import _REVERSE_SIDE_PARENT_FK
 
 
 class SerializerAwareGateTests(TestCase):
@@ -37,6 +38,18 @@ class SerializerAwareGateTests(TestCase):
         self.assertIn("assignments", self.supported["circuits.circuit"]["serializer_only_fields"])
         self.assertIn("a_terminations", self.supported["dcim.cable"]["serializer_only_fields"])
         self.assertIn("b_terminations", self.supported["dcim.cable"]["serializer_only_fields"])
+
+    def test_reverse_side_fields_stay_supported(self):
+        """
+        A reverse-side field is ingestable whether or not the serializer writes it.
+
+        The nested object's own forward FK is what persists the relation, so
+        NetBox making the serializer field read-only (dcim.modulebay
+        installed_module, in 4.7.3) must not turn the shape into an ignored
+        field.
+        """
+        for object_type, field in _REVERSE_SIDE_PARENT_FK:
+            self.assertIn(field, self.supported[object_type]["fields"], object_type)
 
     def test_version_stale_wires_dropped(self):
         """Wires absent from this version's serializer are not supported."""
