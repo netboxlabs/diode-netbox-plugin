@@ -13,6 +13,18 @@ from netbox_diode_plugin.plugin_config import get_diode_user
 class SerializerOnlyWarningE2ETests(APITestCase):
     """Ingesting a serializer-only field warns specifically and still applies."""
 
+    DEVICE_WITH_CREATE_OPTION = {
+        "timestamp": 1,
+        "object_type": "dcim.device",
+        "entity": {"device": {
+            "name": "so-dev-rc-1",
+            "device_type": {"model": "so-dtype-rc-1", "manufacturer": {"name": "so-manu-rc-1"}},
+            "role": {"name": "so-role-rc-1"},
+            "site": {"name": "so-site-rc-1"},
+            "replicate_components": False,
+        }},
+    }
+
     def setUp(self):
         """Mock OAuth2 introspection so the Diode API endpoints accept requests."""
         super().setUp()
@@ -75,3 +87,13 @@ class SerializerOnlyWarningE2ETests(APITestCase):
         warnings = str(r.json().get("change_set", {}).get("warnings"))
         self.assertIn("Ignored unsupported field.", warnings)
         self.assertNotIn(SERIALIZER_ONLY_FIELD_WARNING, warnings)
+
+    def test_device_replicate_components_is_version_stale_here(self):
+        """An option newer than this NetBox is dropped with the generic text; the device still plans."""
+        r = self.client.post(self.diff_url, data=self.DEVICE_WITH_CREATE_OPTION, format="json", **self.auth)
+        self.assertEqual(r.status_code, 200)
+        cs = r.json().get("change_set", {})
+        warnings = str(cs.get("warnings"))
+        self.assertIn("Ignored unsupported field.", warnings)
+        self.assertNotIn(SERIALIZER_ONLY_FIELD_WARNING, warnings)
+        self.assertTrue(cs.get("changes"))

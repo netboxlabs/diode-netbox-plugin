@@ -20,12 +20,16 @@ EXPECTED_GAINS = ["dcim.moduletype.attributes"]
 # Phantom entries: the model still carries these fields but the serializer does
 # not expose them for write, so the old model-walk gate "supported" wires the
 # applier could never persist through the serializer. Later NetBox versions
-# retire most of them; on this version all four remain.
+# retire most of them; on this version the first four remain.
 EXPECTED_LOSSES = [
     "ipam.asn.sites",
     "ipam.service.device",
     "ipam.service.virtual_machine",
     "ipam.vlantranslationpolicy.comments",
+    # Both models are taggable, but their serializers expose tags only from
+    # NetBox 4.7.1 on: a tag sent here could never be saved.
+    "ipam.vlantranslationpolicy.tags",
+    "ipam.vlantranslationrule.tags",
 ]
 
 

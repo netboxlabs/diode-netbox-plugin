@@ -19,7 +19,7 @@ class SerializerAwareGateTests(TestCase):
         self.assertEqual(info["type"], "JSONField")
 
     def test_asns_still_supported(self):
-        """asns stays a supported, model-backed field on sites and providers."""
+        """Sites and providers keep asns as a supported, model-backed field."""
         self.assertIn("asns", self.supported["dcim.site"]["fields"])
         self.assertIn("asns", self.supported["circuits.provider"]["fields"])
 
@@ -42,6 +42,10 @@ class SerializerAwareGateTests(TestCase):
         self.assertIn("assignments", self.supported["circuits.circuit"]["serializer_only_fields"])
         self.assertIn("a_terminations", self.supported["dcim.cable"]["serializer_only_fields"])
         self.assertIn("b_terminations", self.supported["dcim.cable"]["serializer_only_fields"])
+
+    def test_device_create_option_is_serializer_only(self):
+        """The device create-time option is a writable serializer field with no model field."""
+        self.assertIn("replicate_components", self.supported["dcim.device"]["serializer_only_fields"])
 
     def test_version_stale_wires_dropped(self):
         """Wires absent from this version's serializer are not supported."""
