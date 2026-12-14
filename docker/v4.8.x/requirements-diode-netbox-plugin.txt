@@ -1,0 +1,7 @@
+certifi==2026.10.19
+coverage==7.16.0
+grpcio==1.76.0
+protobuf==5.29.6
+pytest==9.0.3
+netboxlabs-netbox-branching==1.2.0
+granian[reload]
