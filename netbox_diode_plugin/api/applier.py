@@ -10,6 +10,7 @@ from enum import Enum
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import models, transaction
 from django.db.utils import IntegrityError
+from netbox.models.features import ChangeLoggingMixin
 from rest_framework.exceptions import ValidationError as ValidationError
 from utilities.exceptions import AbortRequest
 
@@ -39,6 +40,10 @@ from .profile import profiled
 from .supported_models import get_serializer_for_model
 
 logger = logging.getLogger(__name__)
+
+# NetBox 4.7.6 began giving any existing row saved without a prechange snapshot
+# one read from the database (core.signals.snapshot_unsnapshotted_object).
+_NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES = hasattr(ChangeLoggingMixin, "snapshot_from_db")
 
 
 @profiled("apply_changeset")
@@ -1173,6 +1178,22 @@ def _instance_for_deferred_update(created_instance, model_class):
     return instance
 
 
+def _snapshot_where_netbox_would(instance) -> None:
+    """
+    Take a deferred update's prechange snapshot on NetBox 4.7.6 and later.
+
+    NetBox 4.7.6 answered the prechange question the ref_id branch leaves open:
+    its pre_save handler gives an existing row saved without a snapshot one
+    read from the database, and logs a warning each time. A deferred update
+    carries a prechange there whatever the applier does, so it is taken here
+    instead -- sparing the warning and the second read, and recording it in the
+    format the change-log buffer writes when that is active. A snapshot the
+    CREATE left on the instance is still the one kept.
+    """
+    if _NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES and not hasattr(instance, "_prechange_snapshot"):
+        snapshot_for_apply(instance)
+
+
 def _find_existing_object_or_none(data: dict, object_type: str):
     """
     find_existing_object, but a malformed reference means "no match".
@@ -1410,7 +1431,8 @@ def _apply_change(data: dict, model_class: models.Model, change: Change, created
             # ref_id-only update of the same type writes the update's payload
             # onto the very row the create refused to touch.
             #
-            # No prechange snapshot is taken here, and that is a decision
+            # Before NetBox 4.7.6 no prechange snapshot is taken here
+            # (_snapshot_where_netbox_would has 4.7.6 on), and that is a decision
             # rather than an omission. snapshot_for_apply does not only add
             # prechange_data: because NetBox's ObjectChange.has_changes drops
             # an update whose prechange equals its postchange, populating it
@@ -1437,6 +1459,7 @@ def _apply_change(data: dict, model_class: models.Model, change: Change, created
             # Re-read only when the ref resolves to this change's own type;
             # _instance_for_deferred_update has the cross-type case.
             instance = _instance_for_deferred_update(created_instance, model_class)
+            _snapshot_where_netbox_would(instance)
             serializer = serializer_class(instance, data=data, partial=True, context={"request": request})
             serializer.is_valid(raise_exception=True)
             serializer.save()
