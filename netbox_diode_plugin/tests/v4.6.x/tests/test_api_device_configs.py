@@ -328,7 +328,8 @@ class DeviceConfigsAPITestCase(APITestCase):
             results = self._post([self._entry("bad"), self._entry("leaf1")])["results"]
         self.assertEqual(results[0]["status"], "error")
         self.assertEqual(results[0]["device_id"], bad.pk)
-        self.assertIn("store unavailable", results[0]["detail"])
+        self.assertEqual(results[0]["detail"], "config store failed: internal error")
+        self.assertNotIn("store unavailable", str(results), "exception text stays in the log")
         self.assertEqual(results[1]["status"], "stored")
 
     def test_a_device_that_cannot_be_matched_does_not_stop_the_batch(self):
@@ -344,7 +345,8 @@ class DeviceConfigsAPITestCase(APITestCase):
                 mock.patch.object(device_config, "find_device", side_effect=find):
             results = self._post([self._entry("broken"), self._entry("leaf1")])["results"]
         self.assertEqual(results[0]["status"], "error")
-        self.assertIn("ValueError: bad custom field", results[0]["detail"])
+        self.assertEqual(results[0]["detail"], "device match failed: internal error")
+        self.assertNotIn("bad custom field", str(results), "exception text stays in the log")
         self.assertEqual(results[1]["status"], "stored")
         self.assertEqual(results[1]["device_id"], self.leaf1.pk)
 

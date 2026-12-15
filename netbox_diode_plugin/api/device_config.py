@@ -206,9 +206,11 @@ def deliver(handler: Callable, entity_data: dict, encoding: str = ENCODING_IDENT
             device = find_device(entity_data)
     except (ChangeSetException, serializers.ValidationError) as e:
         return Delivery(STATUS_ERROR, detail=f"device match failed: {e}")
-    except Exception as e:  # one bad entity must not fail the batch
+    except Exception:  # one bad entity must not fail the batch
+        # The log keeps the exception for operators. The caller gets a stable
+        # code, never internal detail, as in bulk-plan-apply.
         logger.exception("device match failed")
-        return Delivery(STATUS_ERROR, detail=f"device match failed: {type(e).__name__}: {e}")
+        return Delivery(STATUS_ERROR, detail="device match failed: internal error")
     if device is None:
         return Delivery(STATUS_DEVICE_NOT_FOUND)
 
@@ -222,9 +224,9 @@ def deliver(handler: Callable, entity_data: dict, encoding: str = ENCODING_IDENT
                 candidate=config["candidate"],
                 metadata=config["metadata"],
             )
-    except Exception as e:  # a store failure is reported, never raised
+    except Exception:  # a store failure is reported, never raised
         logger.exception("device config handler failed for device %s", device.pk)
-        return Delivery(STATUS_ERROR, device_id=device.pk, detail=f"{type(e).__name__}: {e}")
+        return Delivery(STATUS_ERROR, device_id=device.pk, detail="config store failed: internal error")
 
     if result is None:
         return Delivery(STATUS_SKIPPED, device_id=device.pk)
