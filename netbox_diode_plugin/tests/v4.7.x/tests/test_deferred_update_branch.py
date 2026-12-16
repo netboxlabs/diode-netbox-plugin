@@ -1,7 +1,7 @@
 """The applier's deferred (ref_id) UPDATE branch: what it re-reads, and what that costs."""
 import uuid
 from types import SimpleNamespace
-from unittest import mock
+from unittest import mock, skipUnless
 
 from core.models import ObjectChange
 from dcim.models import (
@@ -14,7 +14,9 @@ from dcim.models import (
     Site,
     VirtualChassis,
 )
+from django.db.models.signals import post_save
 from django.test import TestCase
+from netbox.models.features import ChangeLoggingMixin
 from utilities.testing import APITestCase
 
 from netbox_diode_plugin.api.applier import (
@@ -23,6 +25,10 @@ from netbox_diode_plugin.api.applier import (
 )
 from netbox_diode_plugin.api.authentication import DiodeOAuth2Authentication
 from netbox_diode_plugin.plugin_config import get_diode_user
+
+# NetBox 4.7.6 began giving a prechange snapshot, read from the database, to any
+# existing row saved without one.
+NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES = hasattr(ChangeLoggingMixin, "snapshot_from_db")
 
 
 class CarryForwardRelationCacheTests(TestCase):
@@ -217,6 +223,61 @@ class DeferredUpdateRefTypeTests(APITestCase):
         self.assertEqual(
             created_vc.description, "CROSSTYPE-WRITE",
             "the ref's own object did not receive the deferred payload",
+        )
+
+    @skipUnless(
+        NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES,
+        "before NetBox 4.7.6 a deferred update records no prechange at all",
+    )
+    def test_a_cross_type_update_records_the_stored_row_as_its_prechange(self):
+        """
+        The prechange is the row as stored, not the CREATE's in-memory object.
+
+        The cross-type case saves the object the CREATE returned, and by then a
+        signal may have written its row. The receiver here stands in for the
+        ones NetBox runs itself (a counter, a chassis master assignment).
+        """
+        def write_the_row(sender, instance, created, **kwargs):
+            if created:
+                VirtualChassis.objects.filter(pk=instance.pk).update(
+                    description="SET BY SIGNAL"
+                )
+
+        post_save.connect(write_the_row, sender=VirtualChassis, weak=False)
+        self.addCleanup(post_save.disconnect, write_the_row, sender=VirtualChassis)
+
+        response = self.client.post(
+            self.apply_url,
+            data={
+                "id": str(uuid.uuid4()),
+                "changes": [
+                    {
+                        "change_id": str(uuid.uuid4()), "change_type": "create",
+                        "object_version": None, "object_type": "dcim.virtualchassis",
+                        "object_id": None, "ref_id": "1", "data": {"name": "dur-vc-signal"},
+                    },
+                    {
+                        "change_id": str(uuid.uuid4()), "change_type": "update",
+                        "object_version": None, "object_type": "dcim.site",
+                        "object_id": None, "ref_id": "1",
+                        "data": {"description": "CROSSTYPE-WRITE"},
+                    },
+                ],
+            },
+            format="json", **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        vc = VirtualChassis.objects.get(name="dur-vc-signal")
+        update = ObjectChange.objects.get(
+            changed_object_type__app_label="dcim",
+            changed_object_type__model="virtualchassis",
+            changed_object_id=vc.pk,
+            action="update",
+        )
+        self.assertEqual(
+            update.prechange_data.get("description"), "SET BY SIGNAL",
+            update.prechange_data,
         )
 
 

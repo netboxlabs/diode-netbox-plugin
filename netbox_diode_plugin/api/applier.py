@@ -1178,7 +1178,7 @@ def _instance_for_deferred_update(created_instance, model_class):
     return instance
 
 
-def _snapshot_where_netbox_would(instance) -> None:
+def _snapshot_where_netbox_would(instance, reread: bool) -> None:
     """
     Take a deferred update's prechange snapshot on NetBox 4.7.6 and later.
 
@@ -1189,9 +1189,20 @@ def _snapshot_where_netbox_would(instance) -> None:
     instead -- sparing the warning and the second read, and recording it in the
     format the change-log buffer writes when that is active. A snapshot the
     CREATE left on the instance is still the one kept.
+
+    The snapshot has to be of the stored row, as NetBox's would be. An instance
+    the caller re-read is that row. The cross-type case holds the CREATE's
+    in-memory object instead, which a signal may have left behind its row, so
+    the row is read for the snapshot alone.
     """
-    if _NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES and not hasattr(instance, "_prechange_snapshot"):
-        snapshot_for_apply(instance)
+    if not _NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES or hasattr(instance, "_prechange_snapshot"):
+        return
+    stored = instance if reread else type(instance).objects.filter(pk=instance.pk).first()
+    if stored is None:
+        return
+    snapshot_for_apply(stored)
+    if stored is not instance and hasattr(stored, "_prechange_snapshot"):
+        instance._prechange_snapshot = stored._prechange_snapshot
 
 
 def _find_existing_object_or_none(data: dict, object_type: str):
@@ -1459,7 +1470,7 @@ def _apply_change(data: dict, model_class: models.Model, change: Change, created
             # Re-read only when the ref resolves to this change's own type;
             # _instance_for_deferred_update has the cross-type case.
             instance = _instance_for_deferred_update(created_instance, model_class)
-            _snapshot_where_netbox_would(instance)
+            _snapshot_where_netbox_would(instance, reread=instance is not created_instance)
             serializer = serializer_class(instance, data=data, partial=True, context={"request": request})
             serializer.is_valid(raise_exception=True)
             serializer.save()
