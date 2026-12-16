@@ -458,3 +458,32 @@ class SnapshotForApplyTestCase(TestCase):
         self.assertTrue(hasattr(self.site, "_prechange_snapshot"))
         # The full serializer includes the m2m relation directly.
         self.assertIn("asns", self.site._prechange_snapshot)
+
+
+class FlushObjectChangesDatabaseTestCase(TestCase):
+    """`_flush_objectchanges` writes each row to the database it was built for."""
+
+    def test_rows_are_written_to_their_own_database(self):
+        """A branch's rows go to the branch schema, not to main."""
+        main_row = ObjectChange()
+        main_row._state.db = "default"
+        branch_rows = [ObjectChange(), ObjectChange()]
+        for row in branch_rows:
+            row._state.db = "schema_branch_abc"
+
+        written = {}
+
+        def fake_using(db):
+            def bulk_create(rows):
+                written[db] = list(rows)
+                return rows
+            return SimpleNamespace(bulk_create=bulk_create)
+
+        with mock.patch.object(change_log_buffer, "_enrich_m2m"), \
+             mock.patch.object(change_log_buffer, "_enrich_tags"), \
+             mock.patch.object(change_log_buffer.post_save, "send"), \
+             mock.patch.object(ObjectChange.objects, "using", side_effect=fake_using):
+            change_log_buffer._flush_objectchanges([main_row, *branch_rows])
+
+        self.assertEqual(written["default"], [main_row])
+        self.assertEqual(written["schema_branch_abc"], branch_rows)
