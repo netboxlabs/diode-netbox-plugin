@@ -210,7 +210,9 @@ def _read_relation_ids(instance, relations: list[tuple[str, str]]) -> dict[str, 
         by_connection[part.db].append(part)
     ids = [[] for _ in relations]
     for parts in by_connection.values():
-        rows = parts[0].union(*parts[1:], all=True) if len(parts) > 1 else parts[0]
+        # Unordered: since Django 6.1 a union takes the first model's default
+        # ordering, whose columns are not in this id-only select.
+        rows = parts[0].union(*parts[1:], all=True).order_by() if len(parts) > 1 else parts[0]
         for index, pk in rows:
             ids[index].append(pk)
     return {name: sorted(values) for (name, _source), values in zip(relations, ids)}
