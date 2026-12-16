@@ -11,6 +11,13 @@ device the entity matches and calls the config store handler::
     handler(device, running=bytes | None, startup=bytes | None,
             candidate=bytes | None, metadata=dict)
 
+The handler's return value decides the status the endpoint reports:
+
+- ``None``: the store took nothing (``skipped``).
+- an object with a ``created`` bool: ``stored`` when True, ``unchanged`` when False.
+- anything else, ``False`` included: ``stored``. Return ``None`` to report that
+  nothing was stored.
+
 The handler is the ``device_config_handler`` plugin setting: the dotted path of a
 callable that a config store plugin provides. Unset, the endpoint stores nothing.
 The endpoint never creates or changes NetBox objects.
