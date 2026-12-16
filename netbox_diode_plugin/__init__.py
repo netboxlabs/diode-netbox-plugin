@@ -110,6 +110,16 @@ class NetBoxDiodePluginConfig(PluginConfig):
         "apply_buffer_change_logging": False,
         "apply_buffer_counter_updates": False,
 
+        # plan_combine_relation_reads: when planning, read an existing row
+        # with fewer queries. Parent ids are taken from the row's own columns
+        # instead of loading each parent, and all its many-to-many ids (tags
+        # included) come in one query instead of one per relation. The
+        # planned result is the same; on a re-sent interface the read drops
+        # from five queries to one. Relations to content types, and reverse
+        # or generic relations, are read as before. On by default; set it to
+        # False to go back to the previous read.
+        "plan_combine_relation_reads": True,
+
         # Per-entity retry on Postgres deadlock (SQLSTATE 40P01) during
         # the apply phase of /bulk-plan-apply. Cross-batch concurrent
         # writes for shared-lookup unique indexes (dcim_site_slug_key,

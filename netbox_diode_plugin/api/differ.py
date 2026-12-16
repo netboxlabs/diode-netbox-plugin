@@ -5,12 +5,16 @@
 import contextvars
 import copy
 import datetime
+import functools
 import logging
 from collections import defaultdict
 
 from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import FieldDoesNotExist
+from django.db.models import IntegerField, Value
 from extras.choices import CustomFieldTypeChoices
 from extras.models import Tag
+from netbox.plugins import get_plugin_config
 from rest_framework import serializers
 from utilities.data import shallow_compare_dict
 
@@ -80,6 +84,8 @@ def prechange_data_from_instance(instance) -> dict: # noqa: C901
         })
 
     diode_fields = legal_fields(model_class)
+    combine = get_plugin_config("netbox_diode_plugin", "plan_combine_relation_reads")
+    relations = []
 
     for field_name, field_info in fields.items():
         # permit only diode fields and the primary key
@@ -88,6 +94,16 @@ def prechange_data_from_instance(instance) -> dict: # noqa: C901
 
         # aliased wire fields read through their backing model attribute
         source = field_info.get("source", field_name)
+        if combine:
+            # Checked before hasattr(), which would itself load the parent.
+            kind = _combined_read_kind(model_class, source)
+            if kind == "parent_id":
+                prechange_data[field_name] = getattr(instance, model_class._meta.get_field(source).attname)
+                continue
+            if kind == "relation_ids":
+                prechange_data[field_name] = None  # filled below, kept in today's key order
+                relations.append((field_name, source))
+                continue
         if not hasattr(instance, source):
             continue
 
@@ -102,6 +118,9 @@ def prechange_data_from_instance(instance) -> dict: # noqa: C901
             prechange_data[field_name] = _pk_or_content_type_ref(value)
         else:
             prechange_data[field_name] = value
+
+    if relations:
+        prechange_data.update(_read_relation_ids(instance, relations))
 
     # Cable terminations are model properties (reverse `terminations`
     # relation), not Django fields, so the loop above omits them and every
@@ -150,6 +169,59 @@ def prechange_data_from_instance(instance) -> dict: # noqa: C901
         return copy.deepcopy(prechange_data)
 
     return prechange_data
+
+@functools.cache
+def _combined_read_kind(model_class, source: str) -> str | None:
+    """
+    How plan_combine_relation_reads reads one field, or None for today's read.
+
+    "parent_id": a column on the row holding the parent's primary key, read
+    from the row instead of loading the parent. "relation_ids": a many-to-many
+    field (tags included), read with the row's other relations in one query.
+    Relations to content types are read as app.model names, so they, and
+    reverse or generic relations, keep today's read.
+    """
+    try:
+        field = model_class._meta.get_field(source)
+    except FieldDoesNotExist:
+        return None
+    related = getattr(field, "related_model", None)
+    if not isinstance(related, type) or issubclass(related, ContentType):
+        return None
+    if field.concrete and (field.many_to_one or field.one_to_one):
+        return "parent_id" if field.target_field.primary_key else None
+    if field.many_to_many and not field.auto_created:
+        return "relation_ids"
+    return None
+
+
+def _read_relation_ids(instance, relations: list[tuple[str, str]]) -> dict[str, list]:
+    """
+    Sorted related ids per wire field, in one query per database connection.
+
+    Each part starts from the relation manager's own queryset, so the router
+    sends it to the connection today's read uses: with a branch active, the
+    branch's connection.
+
+    The parts are joined with UNION ALL, which puts every relation's primary
+    keys in one column, so their types must be compatible: integer and
+    big-integer keys mix, but a UUID or text key would make the query fail.
+    Every many-to-many relation in NetBox points at an integer key.
+    """
+    by_connection = defaultdict(list)
+    for index, (_name, source) in enumerate(relations):
+        marker = Value(index, output_field=IntegerField())
+        part = getattr(instance, source).all().order_by().values_list(marker, "pk")
+        by_connection[part.db].append(part)
+    ids = [[] for _ in relations]
+    for parts in by_connection.values():
+        # Unordered: since Django 6.1 a union takes the first model's default
+        # ordering, whose columns are not in this id-only select.
+        rows = parts[0].union(*parts[1:], all=True).order_by() if len(parts) > 1 else parts[0]
+        for index, pk in rows:
+            ids[index].append(pk)
+    return {name: sorted(values) for (name, _source), values in zip(relations, ids)}
+
 
 def _pk_or_content_type_ref(value):
     if isinstance(value, ContentType):
