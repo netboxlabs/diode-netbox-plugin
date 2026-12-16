@@ -14,6 +14,7 @@ from dcim.models import (
     Site,
     VirtualDeviceContext,
 )
+from django.apps import apps
 from django.conf import settings
 from django.db import connections
 from django.test import TestCase, override_settings
@@ -143,6 +144,8 @@ class CombinedRelationReadTests(TestCase):
         rows this test created. Only a read that loads no parent object can
         run here at all; today's read fails on its first parent.
         """
+        if not apps.is_installed("netbox_branching"):
+            self.skipTest("netbox_branching plugin not installed")
         from netbox_branching.models import Branch
         from netbox_branching.utilities import activate_branch
 
