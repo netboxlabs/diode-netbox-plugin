@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 
 from django.apps import apps
+from django.conf import settings as django_settings
+from django.core.exceptions import RequestDataTooBig
 from django.db import transaction
 from django.db.utils import OperationalError
 from netbox.plugins import get_plugin_config
@@ -15,7 +17,10 @@ from rest_framework import status, views
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
-from . import customfield_cache  # noqa: F401 - imported for side-effect install at module load
+from . import (
+    customfield_cache,  # noqa: F401 - imported for side-effect install at module load
+    device_config,
+)
 from .applier import apply_changeset
 from .authentication import DiodeOAuth2Authentication
 from .change_log_buffer import buffered_change_logging, request_change_logging_batch
@@ -731,6 +736,98 @@ class BulkPlanApplyView(views.APIView):
                 _sanitize_for_log(entry_id),
             )
             return None, {"request": {"__all__": ["internal error"]}}
+
+
+def _content_length(request) -> int:
+    try:
+        return int(request.META.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        return 0
+
+
+class DeviceConfigView(views.APIView):
+    """
+    Deliver the configs that device entities carry to the config store.
+
+    Takes the bulk-plan request body; each entity must be a ``dcim.device`` with
+    ``config``. ``config_encoding: "gzip"`` means each blob is gzip-compressed
+    before its base64 encoding. Finds the existing device for each entity and hands its config to
+    the config store. Creates and changes no NetBox object. Always on main: the
+    config store's models are not branch-aware, so a branch header is refused.
+    """
+
+    authentication_classes = [DiodeOAuth2Authentication]
+    permission_classes = [IsAuthenticated, require_scopes(SCOPE_NETBOX_WRITE)]
+
+    def post(self, request, *args, **kwargs):
+        """Deliver a batch of device configs."""
+        try:
+            return self._post(request)
+        except RequestDataTooBig:
+            # DATA_UPLOAD_MAX_MEMORY_SIZE: the caller must send a smaller batch.
+            return Response(
+                {"errors": {"request": {"__all__": ["request body too large"]}}},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+        except Exception:
+            logger.exception("unexpected error in device-configs")
+            return Response(
+                {"errors": {"request": {"__all__": ["internal error"]}}},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+    def _post(self, request):
+        # Whether NetBox applies DATA_UPLOAD_MAX_MEMORY_SIZE before DRF reads the
+        # stream differs between NetBox versions; check it here so every version
+        # answers a large body the same way.
+        limit = django_settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+        if limit is not None and _content_length(request) > limit:
+            raise RequestDataTooBig("request body exceeded DATA_UPLOAD_MAX_MEMORY_SIZE")
+        entities = request.data.get("entities")
+        if not isinstance(entities, list) or len(entities) == 0:
+            return Response(
+                {"errors": {"request": {"entities": ["a non-empty list of entities is required"]}}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if _active_branch() is not None:
+            return Response(
+                {"errors": {"request": {"branch": ["device configs are stored on main only"]}}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        encoding = request.data.get("config_encoding") or device_config.ENCODING_IDENTITY
+        if encoding not in device_config.CONFIG_ENCODINGS:
+            return Response(
+                {"errors": {"request": {"config_encoding": [
+                    f"must be one of {', '.join(device_config.CONFIG_ENCODINGS)}"
+                ]}}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        handler = device_config.resolve_handler()
+        if handler is None:
+            no_handler = device_config.Delivery(device_config.STATUS_NO_HANDLER).to_dict()
+            return Response({"results": [{"id": e.get("id"), **no_handler} for e in entities]})
+
+        obj_token = enter_request_obj_cache()
+        prechange_token = enter_prechange_cache()
+        try:
+            results = [{"id": entry.get("id"), **self._deliver(handler, entry, encoding)} for entry in entities]
+        finally:
+            exit_prechange_cache(prechange_token)
+            exit_request_obj_cache(obj_token)
+        return Response({"results": results})
+
+    @staticmethod
+    def _deliver(handler, entry, encoding):
+        extracted = _extract_entity_data(entry)
+        if extracted.error is not None:
+            return device_config.Delivery(device_config.STATUS_ERROR, detail=str(extracted.error)).to_dict()
+        if extracted.object_type != device_config.DEVICE_OBJECT_TYPE:
+            return device_config.Delivery(
+                device_config.STATUS_ERROR,
+                detail=f"object_type must be {device_config.DEVICE_OBJECT_TYPE}",
+            ).to_dict()
+        return device_config.deliver(handler, extracted.entity_data, encoding).to_dict()
 
 
 class GetDefaultBranchView(views.APIView):
