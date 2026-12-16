@@ -200,8 +200,13 @@ def _read_relation_ids(instance, relations: list[tuple[str, str]]) -> dict[str, 
     Sorted related ids per wire field, in one query per database connection.
 
     Each part starts from the relation manager's own queryset, so the router
-    sends it where today's read goes: with a branch active, the many-to-many
-    link tables are not branch-aware and must not be queried directly.
+    sends it to the connection today's read uses: with a branch active, the
+    branch's connection.
+
+    The parts are joined with UNION ALL, which puts every relation's primary
+    keys in one column, so their types must be compatible: integer and
+    big-integer keys mix, but a UUID or text key would make the query fail.
+    Every many-to-many relation in NetBox points at an integer key.
     """
     by_connection = defaultdict(list)
     for index, (_name, source) in enumerate(relations):
