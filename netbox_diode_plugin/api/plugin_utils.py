@@ -1,8 +1,8 @@
 """Diode plugin helpers."""
 
 # Generated code. DO NOT EDIT.
-# Source: NetBox v4.7.0
-# Timestamp: 2026-09-02 20:52:39Z
+# Source: NetBox v4.8.0-pre
+# Timestamp: 2026-12-14 14:23:52Z
 
 from dataclasses import dataclass
 import datetime
@@ -380,6 +380,9 @@ _JSON_REF_INFO = {
         "module_bay_type": RefInfo(
             object_type="dcim.modulebaytype", field_name="object", is_generic=True
         ),
+        "mac_block": RefInfo(
+            object_type="dcim.macblock", field_name="object", is_generic=True
+        ),
     },
     "circuits.circuit": {
         "assignments": RefInfo(
@@ -679,6 +682,10 @@ _JSON_REF_INFO = {
             field_name="assigned_object",
             is_generic=True,
         ),
+        "owner": RefInfo(object_type="users.owner", field_name="owner"),
+        "tags": RefInfo(object_type="extras.tag", field_name="tags", is_many=True),
+    },
+    "dcim.macblock": {
         "owner": RefInfo(object_type="users.owner", field_name="owner"),
         "tags": RefInfo(object_type="extras.tag", field_name="tags", is_many=True),
     },
@@ -1269,6 +1276,9 @@ _JSON_REF_INFO = {
             field_name="assigned_object",
             is_generic=True,
         ),
+        "assigned_object_mac_block": RefInfo(
+            object_type="dcim.macblock", field_name="assigned_object", is_generic=True
+        ),
         "created_by": RefInfo(object_type="users.user", field_name="created_by"),
         "tags": RefInfo(object_type="extras.tag", field_name="tags", is_many=True),
     },
@@ -1658,6 +1668,9 @@ _JSON_REF_INFO = {
         "interface_module_bay_type": RefInfo(
             object_type="dcim.modulebaytype", field_name="interface", is_generic=True
         ),
+        "interface_mac_block": RefInfo(
+            object_type="dcim.macblock", field_name="interface", is_generic=True
+        ),
     },
     "ipam.ipaddress": {
         "assigned_object_fhrp_group": RefInfo(
@@ -1781,11 +1794,13 @@ _JSON_REF_INFO = {
     },
     "ipam.vlantranslationpolicy": {
         "owner": RefInfo(object_type="users.owner", field_name="owner"),
+        "tags": RefInfo(object_type="extras.tag", field_name="tags", is_many=True),
     },
     "ipam.vlantranslationrule": {
         "policy": RefInfo(
             object_type="ipam.vlantranslationpolicy", field_name="policy"
         ),
+        "tags": RefInfo(object_type="extras.tag", field_name="tags", is_many=True),
     },
     "ipam.vrf": {
         "export_targets": RefInfo(
@@ -2149,6 +2164,9 @@ _JSON_REF_INFO = {
         ),
         "object_module_bay_type": RefInfo(
             object_type="dcim.modulebaytype", field_name="object", is_generic=True
+        ),
+        "object_mac_block": RefInfo(
+            object_type="dcim.macblock", field_name="object", is_generic=True
         ),
         "role": RefInfo(object_type="tenancy.contactrole", field_name="role"),
         "tags": RefInfo(object_type="extras.tag", field_name="tags", is_many=True),
@@ -2723,6 +2741,9 @@ _JSON_REF_INFO = {
             field_name="assigned_object",
             is_generic=True,
         ),
+        "assigned_object_mac_block": RefInfo(
+            object_type="dcim.macblock", field_name="assigned_object", is_generic=True
+        ),
         "l2vpn": RefInfo(object_type="vpn.l2vpn", field_name="l2vpn"),
         "tags": RefInfo(object_type="extras.tag", field_name="tags", is_many=True),
     },
@@ -3118,6 +3139,9 @@ _JSON_REF_INFO = {
         "termination_module_bay_type": RefInfo(
             object_type="dcim.modulebaytype", field_name="termination", is_generic=True
         ),
+        "termination_mac_block": RefInfo(
+            object_type="dcim.macblock", field_name="termination", is_generic=True
+        ),
         "tunnel": RefInfo(object_type="vpn.tunnel", field_name="tunnel"),
     },
     "wireless.wirelesslan": {
@@ -3212,6 +3236,7 @@ _GENERIC_OBJECT_VARIANTS: dict[str, str] = {
     "object_l2vpn_termination": "vpn.l2vpntermination",
     "object_location": "dcim.location",
     "object_mac_address": "dcim.macaddress",
+    "object_mac_block": "dcim.macblock",
     "object_manufacturer": "dcim.manufacturer",
     "object_module": "dcim.module",
     "object_module_bay": "dcim.modulebay",
@@ -3550,6 +3575,7 @@ _LEGAL_FIELDS = {
             "primary_ip4",
             "primary_ip6",
             "rack",
+            "replicate_components",
             "role",
             "serial",
             "site",
@@ -3641,6 +3667,8 @@ _LEGAL_FIELDS = {
             "enabled",
             "label",
             "lag",
+            "lag_hash_policy",
+            "lag_mode",
             "mac_address",
             "mark_connected",
             "mgmt_only",
@@ -3729,6 +3757,19 @@ _LEGAL_FIELDS = {
             "description",
             "mac_address",
             "owner",
+            "tags",
+        ]
+    ),
+    "dcim.macblock": frozenset(
+        [
+            "comments",
+            "custom_fields",
+            "description",
+            "enforce_unique",
+            "name",
+            "owner",
+            "prefix",
+            "prefix_length",
             "tags",
         ]
     ),
@@ -4117,6 +4158,7 @@ _LEGAL_FIELDS = {
             "new_window",
             "object_types",
             "owner",
+            "restricted",
             "weight",
         ]
     ),
@@ -4326,10 +4368,10 @@ _LEGAL_FIELDS = {
         ]
     ),
     "ipam.vlantranslationpolicy": frozenset(
-        ["comments", "description", "name", "owner"]
+        ["comments", "description", "name", "owner", "tags"]
     ),
     "ipam.vlantranslationrule": frozenset(
-        ["description", "local_vid", "policy", "remote_vid"]
+        ["description", "local_vid", "policy", "remote_vid", "tags"]
     ),
     "ipam.vrf": frozenset(
         [
@@ -4697,6 +4739,7 @@ _OBJECT_TYPE_PRIMARY_VALUE_FIELD_MAP = {
     "circuits.circuit": "cid",
     "ipam.ipaddress": "address",
     "dcim.macaddress": "mac_address",
+    "dcim.macblock": "prefix",
     "dcim.moduletype": "model",
     "ipam.prefix": "prefix",
     "dcim.racktype": "model",
@@ -4839,6 +4882,9 @@ _FORMAT_TRANSFORMATIONS = {
         "rf_channel_width": transform_float_to_decimal,
         "speed": int_from_int64string,
         "tx_power": int_from_int64string,
+    },
+    "dcim.macblock": {
+        "prefix_length": int_from_int64string,
     },
     "dcim.moduletype": {
         "attributes": parse_json,

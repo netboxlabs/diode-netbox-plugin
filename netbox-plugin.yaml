@@ -4,7 +4,7 @@ package_name: netboxlabs-diode-netbox-plugin
 plugin_name: netbox_diode_plugin
 
 netbox_min: "4.4.10"
-netbox_max: "4.7.99"
+netbox_max: "4.8.99"
 
 config:
   required_settings: []

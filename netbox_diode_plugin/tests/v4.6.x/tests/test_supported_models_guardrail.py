@@ -24,6 +24,10 @@ EXPECTED_GAINS = ["dcim.moduletype.attributes"]
 EXPECTED_LOSSES = [
     "ipam.service.device",
     "ipam.service.virtual_machine",
+    # Both models are taggable, but their serializers expose tags only from
+    # NetBox 4.7.1 on: a tag sent here could never be saved.
+    "ipam.vlantranslationpolicy.tags",
+    "ipam.vlantranslationrule.tags",
 ]
 
 

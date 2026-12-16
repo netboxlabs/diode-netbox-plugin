@@ -37,8 +37,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
+      # Each NetBox version reports its own result: a failure on one must
+      # not cancel the runs still in progress on the others.
+      fail-fast: false
       matrix:
-        netbox: [ "v4.7.0", "v4.6.10", "v4.5.5", "v4.4.10" ]
+        netbox: [ "v4.8.0-pre", "v4.7.0", "v4.6.10", "v4.5.5", "v4.4.10" ]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
