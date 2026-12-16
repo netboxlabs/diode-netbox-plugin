@@ -116,8 +116,9 @@ class NetBoxDiodePluginConfig(PluginConfig):
         # included) come in one query instead of one per relation. The
         # planned result is the same; on a re-sent interface the read drops
         # from five queries to one. Relations to content types, and reverse
-        # or generic relations, are read as before.
-        "plan_combine_relation_reads": False,
+        # or generic relations, are read as before. On by default; set it to
+        # False to go back to the previous read.
+        "plan_combine_relation_reads": True,
 
         # Per-entity retry on Postgres deadlock (SQLSTATE 40P01) during
         # the apply phase of /bulk-plan-apply. Cross-batch concurrent
