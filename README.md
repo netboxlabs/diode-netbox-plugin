@@ -24,7 +24,12 @@ at [https://netboxlabs.com/blog/introducing-diode-streamlining-data-ingestion-in
 |    >= 4.4.10    |     1.7.0      |
 |    >= 4.5.0     |     1.7.0      |
 |    >= 4.6.0     |     1.12.0     |
+|    >= 4.6.9     |     1.17.0     |
 |    >= 4.7.0     |     1.17.0     |
+
+Plugin 1.16.0 does not work with NetBox 4.6.9 or later. Once the plugin is loaded, creating a device or an
+interface fails with `update_counter() got an unexpected keyword argument 'using'`, in the UI and the REST API
+as well as through Diode. Use plugin 1.17.0 or later with NetBox 4.6.9 and later.
 
 ## Installation
 
