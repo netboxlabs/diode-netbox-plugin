@@ -43,6 +43,9 @@ MATCH_ONLY_TYPES = frozenset({"users.user"})
 # Plans keep tags as pks, the same as for every other type, so the differ's tag
 # merge and comparison stay uniform; the applier converts to slugs just before
 # the serializer runs.
+# On a config context, tags are not labels: they limit which devices get the
+# context. The tag merge only adds tags, so a tag that an ingest adds changes
+# which devices get the context until someone removes the tag in NetBox.
 SLUG_TAG_TYPES = frozenset({"extras.configcontext"})
 
 
