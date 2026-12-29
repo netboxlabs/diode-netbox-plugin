@@ -79,13 +79,13 @@ class FindObjCacheKeyTestCase(TestCase):
         key = _find_obj_cache_key(data, "dcim.device")
         self.assertIsNotNone(key)
 
-    def test_unresolved_reference_same_type_same_key(self):
-        """Different UUIDs for same object type produce the same key."""
+    def test_unresolved_reference_same_type_different_uuid_different_key(self):
+        """Different UUIDs for same object type must not collide on the same cache key."""
         data1 = {"name": "device-1", "site_id": UnresolvedReference("dcim.site", "uuid-1")}
         data2 = {"name": "device-1", "site_id": UnresolvedReference("dcim.site", "uuid-2")}
         key1 = _find_obj_cache_key(data1, "dcim.device")
         key2 = _find_obj_cache_key(data2, "dcim.device")
-        self.assertEqual(key1, key2)
+        self.assertNotEqual(key1, key2)
 
     def test_unresolved_reference_different_type_different_key(self):
         """Different unresolved object types produce different keys."""

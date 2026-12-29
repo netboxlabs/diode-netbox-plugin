@@ -1559,7 +1559,14 @@ class ObjectMatchCriteria:
             if isinstance(lookup_value, UnresolvedReference):
                 return None  # cannot match, missing field data
             if isinstance(lookup_value, dict):
-                return None  # cannot match, missing field data
+                if field.is_relation and field.related_model is not None:
+                    rel_object_type = get_object_type(field.related_model)
+                    resolved_rel = find_existing_object(lookup_value, rel_object_type)
+                    if resolved_rel is None:
+                        return None  # cannot match, referenced object not found
+                    lookup_value = resolved_rel.pk
+                else:
+                    return None  # cannot match, missing field data
             lookup_kwargs[field.name] = lookup_value
 
         qs = self.model_class.objects.filter(**lookup_kwargs)
@@ -2847,6 +2854,23 @@ def fingerprints(data: dict, object_type: str) -> list[str]:
     fps.append(fp)
     return fps
 
+def _canonicalize_cache_dict(d: dict) -> tuple:
+    """Return a deterministic, hashable representation of a dict for cache keying."""
+    canonical = []
+    for k, v in sorted(d.items()):
+        if k.startswith("_"):
+            continue
+        if isinstance(v, UnresolvedReference):
+            canonical.append((k, f"__unresolved__:{v.object_type}:{v.uuid}"))
+        elif isinstance(v, dict):
+            canonical.append((k, _canonicalize_cache_dict(v)))
+        elif isinstance(v, list):
+            continue
+        else:
+            canonical.append((k, str(v)))
+    return tuple(canonical)
+
+
 def _find_obj_cache_key(data: dict, object_type: str) -> str | None:
     """
     Build a deterministic cache key from entity lookup data.
@@ -2889,9 +2913,20 @@ def _find_obj_cache_key(data: dict, object_type: str) -> str | None:
         if k.startswith("_"):
             continue
         if isinstance(v, UnresolvedReference):
-            items.append((k, f"__unresolved__:{v.object_type}"))
-        elif isinstance(v, (dict, list)):
-            continue  # skip complex nested data, not used by matchers
+            items.append((k, f"__unresolved__:{v.object_type}:{v.uuid}"))
+        elif isinstance(v, dict):
+            try:
+                model_class = get_object_type_model(object_type)
+                field = model_class._meta.get_field(k)
+            except (KeyError, ValueError, FieldDoesNotExist):
+                continue
+            if not getattr(field, "is_relation", False):
+                continue
+            canonical = _canonicalize_cache_dict(v)
+            if canonical:
+                items.append((k, canonical))
+        elif isinstance(v, list):
+            continue  # skip list data, not used by matchers
         else:
             items.append((k, str(v)))
 
