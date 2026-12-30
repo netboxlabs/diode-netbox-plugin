@@ -10,7 +10,9 @@ from enum import Enum
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import models, transaction
 from django.db.utils import IntegrityError
+from netbox.models.features import ChangeLoggingMixin
 from rest_framework.exceptions import ValidationError as ValidationError
+from utilities.exceptions import AbortRequest
 
 from .change_log_buffer import snapshot_for_apply
 from .common import (
@@ -27,6 +29,7 @@ from .matcher import (
     annotate_vc_member_counts,
     contradicting_vc_discriminator,
     find_existing_object,
+    forget_cached_answers,
     invalidate_find_obj_entry,
     narrow_vc_candidates,
     pre_save_match_binds_only,
@@ -37,6 +40,10 @@ from .profile import profiled
 from .supported_models import get_serializer_for_model
 
 logger = logging.getLogger(__name__)
+
+# NetBox 4.7.6 began giving any existing row saved without a prechange snapshot
+# one read from the database (core.signals.snapshot_unsnapshotted_object).
+_NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES = hasattr(ChangeLoggingMixin, "snapshot_from_db")
 
 
 @profiled("apply_changeset")
@@ -62,8 +69,13 @@ def apply_changeset(change_set: ChangeSet, request) -> ChangeSetResult:
             data = _pre_apply(model_class, change, created)
             _apply_change(data, model_class, change, created, request, change_set, warnings,
                           bound_only)
+            forget_cached_answers(object_type)
         except ValidationError as e:
             raise error_from_validation_error(e, object_type)
+        except AbortRequest as e:
+            # NetBox refuses the save (e.g. a tag not allowed on this type);
+            # report its message, as NetBox's own API does.
+            raise _err(str(e.message), object_type, NON_FIELD_ERRORS)
         except ObjectDoesNotExist:
             raise _err(f"{object_type} with id {change.object_id} does not exist", object_type, "object_id")
         except TypeError as e:
@@ -293,7 +305,7 @@ def _warn_bind_discarded_fields(warnings: list, instance, object_type: str, seri
 def _try_find_and_update_existing_instance(data: dict, object_type: str, serializer_class, request):
     """Try to find existing auto-created instance and update it."""
     try:
-        instance = find_existing_object(data, object_type)
+        instance = find_existing_object(data, object_type, fallback=False)
         if instance:
             snapshot_for_apply(instance)
             update_data = _strip_matched_cable_terminations(data, object_type, instance)
@@ -1168,6 +1180,33 @@ def _instance_for_deferred_update(created_instance, model_class):
     return instance
 
 
+def _snapshot_where_netbox_would(instance, reread: bool) -> None:
+    """
+    Take a deferred update's prechange snapshot on NetBox 4.7.6 and later.
+
+    NetBox 4.7.6 answered the prechange question the ref_id branch leaves open:
+    its pre_save handler gives an existing row saved without a snapshot one
+    read from the database, and logs a warning each time. A deferred update
+    carries a prechange there whatever the applier does, so it is taken here
+    instead -- sparing the warning and the second read, and recording it in the
+    format the change-log buffer writes when that is active. A snapshot the
+    CREATE left on the instance is still the one kept.
+
+    The snapshot has to be of the stored row, as NetBox's would be. An instance
+    the caller re-read is that row. The cross-type case holds the CREATE's
+    in-memory object instead, which a signal may have left behind its row, so
+    the row is read for the snapshot alone.
+    """
+    if not _NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES or hasattr(instance, "_prechange_snapshot"):
+        return
+    stored = instance if reread else type(instance).objects.filter(pk=instance.pk).first()
+    if stored is None:
+        return
+    snapshot_for_apply(stored)
+    if stored is not instance and hasattr(stored, "_prechange_snapshot"):
+        instance._prechange_snapshot = stored._prechange_snapshot
+
+
 def _find_existing_object_or_none(data: dict, object_type: str):
     """
     find_existing_object, but a malformed reference means "no match".
@@ -1183,7 +1222,8 @@ def _find_existing_object_or_none(data: dict, object_type: str):
     puts around its lookup, which is why only that path stayed a clean 400.
     """
     try:
-        return find_existing_object(data, object_type)
+        # An identity question: a row found only by part number caused no conflict.
+        return find_existing_object(data, object_type, fallback=False)
     except (ValueError, TypeError) as e:
         logger.debug(f"malformed reference in {object_type} match lookup: {e}")
         return None
@@ -1404,7 +1444,8 @@ def _apply_change(data: dict, model_class: models.Model, change: Change, created
             # ref_id-only update of the same type writes the update's payload
             # onto the very row the create refused to touch.
             #
-            # No prechange snapshot is taken here, and that is a decision
+            # Before NetBox 4.7.6 no prechange snapshot is taken here
+            # (_snapshot_where_netbox_would has 4.7.6 on), and that is a decision
             # rather than an omission. snapshot_for_apply does not only add
             # prechange_data: because NetBox's ObjectChange.has_changes drops
             # an update whose prechange equals its postchange, populating it
@@ -1431,6 +1472,7 @@ def _apply_change(data: dict, model_class: models.Model, change: Change, created
             # Re-read only when the ref resolves to this change's own type;
             # _instance_for_deferred_update has the cross-type case.
             instance = _instance_for_deferred_update(created_instance, model_class)
+            _snapshot_where_netbox_would(instance, reread=instance is not created_instance)
             serializer = serializer_class(instance, data=data, partial=True, context={"request": request})
             serializer.is_valid(raise_exception=True)
             serializer.save()

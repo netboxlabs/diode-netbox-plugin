@@ -8,12 +8,17 @@ from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Module, Mo
 from django.test import SimpleTestCase, TestCase
 from extras.choices import CustomFieldTypeChoices
 from extras.models import CustomField
+from netbox.models.features import ChangeLoggingMixin
 from rest_framework import serializers
 from utilities.testing import APITestCase
 
 from netbox_diode_plugin.api import transformer
 from netbox_diode_plugin.api.authentication import DiodeOAuth2Authentication
 from netbox_diode_plugin.plugin_config import get_diode_user
+
+# NetBox 4.7.6 began giving a prechange snapshot, read from the database, to any
+# existing row saved without one.
+NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES = hasattr(ChangeLoggingMixin, "snapshot_from_db")
 
 
 class ModuleAdoptionE2ETests(APITestCase):
@@ -839,7 +844,7 @@ class ModuleBayInstalledModuleE2ETests(APITestCase):
         self.assertEqual(module.module_bay_id, bay.pk)
         self.assertEqual(Module.objects.filter(device=self.dev).count(), 1)
 
-    def test_deferred_reverse_write_records_an_update_with_no_prechange(self):
+    def test_deferred_reverse_write_changelog_shape_is_pinned(self):
         """
         Pin the changelog shape of the deferred (ref_id) UPDATE branch.
 
@@ -858,8 +863,20 @@ class ModuleBayInstalledModuleE2ETests(APITestCase):
         ships: a changelog behaviour change must be a decision, not a side
         effect of an unrelated fix. Shipped direction: unchanged from before
         the re-read -- both rows recorded, neither carrying a prechange.
+
+        NetBox 4.7.6 took that decision upstream: it gives a row saved without
+        a snapshot one read from the database, so from there on the write that
+        persists nothing is the row has_changes drops, and only the create is
+        recorded.
         """
-        self._apply(self._diff(self._installed_module_entity()))
+        cs = self._diff(self._installed_module_entity())
+        # the deferred write is planned: a lone 'create' below is that write
+        # being dropped, not the shape having planned no update at all
+        deferred = [c for c in cs["changes"]
+                    if c["object_type"] == "dcim.modulebay" and c["change_type"] == "update"]
+        self.assertEqual(len(deferred), 1, cs)
+        self.assertIsNotNone(deferred[0]["ref_id"], deferred[0])
+        self._apply(cs)
 
         bay = ModuleBay.objects.get(device=self.dev, name="im-bay1")
         rows = list(ObjectChange.objects.filter(
@@ -868,7 +885,8 @@ class ModuleBayInstalledModuleE2ETests(APITestCase):
             changed_object_id=bay.pk,
         ).order_by("pk"))
 
-        self.assertEqual([r.action for r in rows], ["create", "update"], rows)
+        expected = ["create"] if NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES else ["create", "update"]
+        self.assertEqual([r.action for r in rows], expected, rows)
         for row in rows:
             self.assertIsNone(row.prechange_data, row)
             self.assertIsNotNone(row.postchange_data, row)

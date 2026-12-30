@@ -19,11 +19,11 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.backends.postgresql.psycopg_any import NumericRange
-from django.db.models.signals import post_delete, post_save
 from extras.models import CustomField
 from netaddr.eui import EUI
 from rest_framework import status
 
+from . import customfield_version
 from .supported_models import extract_supported_models
 
 logger = logging.getLogger("netbox.diode_data")
@@ -62,12 +62,7 @@ def _get_custom_fields_for_model(model) -> tuple:
     return tuple(CustomField.objects.get_for_model(model))
 
 
-def _on_custom_field_change(**kwargs):
-    _get_custom_fields_for_model.cache_clear()
-
-
-post_save.connect(_on_custom_field_change, sender=CustomField)
-post_delete.connect(_on_custom_field_change, sender=CustomField)
+customfield_version.register(_get_custom_fields_for_model.cache_clear)
 
 @dataclass
 class UnresolvedReference:
@@ -118,10 +113,16 @@ class Change:
     before: dict | None = field(default=None)
     data: dict | None = field(default=None)
     new_refs: list[str] = field(default_factory=list)
+    # Names of every tag the object holds once the change applies (the tags
+    # in before and data), as {"ref", "name", "slug"} where ref is the value
+    # as it appears in those lists: a tag primary key or a new_object ref.
+    # Informational: None on models without tags, or when a ref does not
+    # resolve. Not read back by the applier.
+    tags_resolved: list[dict] | None = field(default=None)
 
     def to_dict(self) -> dict:
         """Convert the change to a dictionary."""
-        return {
+        d = {
             "id": self.id,
             "change_type": self.change_type.value,
             "object_type": self.object_type,
@@ -132,6 +133,9 @@ class Change:
             "data": self.data,
             "new_refs": self.new_refs,
         }
+        if self.tags_resolved is not None:
+            d["tags_resolved"] = self.tags_resolved
+        return d
 
     @classmethod
     def from_dict(cls, data: dict) -> "Change":
@@ -190,9 +194,11 @@ class ChangeSet:
         for change in self.changes:
             model = apps.get_model(change.object_type)
 
-            change_data = change.data.copy()
-            if change.before:
-                change_data.update(change.before)
+            # Validate the state the change produces: the prior state with the
+            # change's data laid over it. The data must win, or an update is
+            # validated against the values it replaces (and its custom_fields
+            # against a before snapshot whose null values were stripped).
+            change_data = {**(change.before or {}), **change.data}
 
             # Serializer-aliased wire names (e.g. a field exposed with
             # source=<model attr>) are not settable model attributes; rename
@@ -238,9 +244,13 @@ class ChangeSet:
                 "custom_fields": unknown_errors
             })
 
+        # A required field is unset when it is absent or holds an empty value,
+        # the same values NetBox's CustomField.validate() rejects. Planned
+        # update data names every custom field (unset ones default to null),
+        # so checking the key alone would let an empty required field through.
         req_errors = []
         for field_name, cf in custom_fields.items():
-            if cf.required and field_name not in data:
+            if cf.required and data.get(field_name) in (None, ""):
                 req_errors.append(f"Custom field '{field_name}' is required.")
         if req_errors:
             raise ValidationError({

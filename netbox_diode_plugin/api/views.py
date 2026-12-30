@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 
 from django.apps import apps
+from django.conf import settings as django_settings
+from django.core.exceptions import RequestDataTooBig
 from django.db import transaction
 from django.db.utils import OperationalError
 from netbox.plugins import get_plugin_config
@@ -15,7 +17,10 @@ from rest_framework import status, views
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
-from . import customfield_cache  # noqa: F401 - imported for side-effect install at module load
+from . import (
+    customfield_cache,  # noqa: F401 - imported for side-effect install at module load
+    device_config,
+)
 from .applier import apply_changeset
 from .authentication import DiodeOAuth2Authentication
 from .change_log_buffer import buffered_change_logging, request_change_logging_batch
@@ -79,10 +84,16 @@ def _sanitize_for_log(value, max_len=200):
     return s.replace("\n", "").replace("\r", "")[:max_len]
 
 
-# Try to import Branch model at module level
+# Status reported for a default branch that is set but no longer exists. It is
+# not a netbox-branching status.
+DEFAULT_BRANCH_MISSING = "missing"
+
+# Try to import Branch model and the active branch at module level
 Branch = None
+active_branch = None
 try:
     if apps.is_installed("netbox_branching"):
+        from netbox_branching.contextvars import active_branch
         from netbox_branching.models import Branch
 except ImportError:
     logger.warning(
@@ -110,6 +121,10 @@ def get_valid_entity_keys(model_name):
 def _apply_one_changeset(change_set: ChangeSet, request) -> ChangeSetResult:
     """
     Apply one changeset, returning a ChangeSetResult on success or on ChangeSetException.
+
+    A commit hook (``transaction.on_commit``) that raises after COMMIT cannot
+    undo the writes, so its error is logged and the result is returned as
+    applied rather than reported as a failure (or retried as a deadlock).
 
     The apply runs inside three opt-in side-effect bypasses (each gated
     by its own plugin setting; all default to off so the plugin behaves
@@ -147,6 +162,12 @@ def _apply_one_changeset(change_set: ChangeSet, request) -> ChangeSetResult:
     ``apply_buffer_counter_updates`` (default off), no-op when
     ``apply_bypass_counter_updates`` is also on.
     """
+    committed = False
+
+    def mark_committed():
+        nonlocal committed
+        committed = True
+
     try:
         with (
             transaction.atomic(),
@@ -156,10 +177,18 @@ def _apply_one_changeset(change_set: ChangeSet, request) -> ChangeSetResult:
             buffered_change_logging(),
             bypass_search_indexing(),
         ):
-            return apply_changeset(change_set, request)
+            # Registered first: commit hooks run in order, so this one has run
+            # before any later hook can raise.
+            transaction.on_commit(mark_committed)
+            result = apply_changeset(change_set, request)
     except ChangeSetException as e:
         logger.error(f"Error applying change set: {e}")
         return ChangeSetResult(id=change_set.id, errors=e.errors)
+    except Exception:
+        if not committed:
+            raise
+        logger.exception("commit hook failed after change set %s was applied", _sanitize_for_log(change_set.id))
+    return result
 
 
 def _apply_one_changeset_with_retry(change_set: ChangeSet, request, entity_id) -> ChangeSetResult:
@@ -194,39 +223,27 @@ def _apply_one_changeset_with_retry(change_set: ChangeSet, request, entity_id) -
             attempt += 1
 
 
-def _get_branch_schema_id(request):
-    """Return the branch schema ID from the X-NetBox-Branch header or plugin Setting fallback."""
-    branch_schema_id = request.headers.get("X-NetBox-Branch")
+def _active_branch():
+    """
+    Return the branch this request runs on, or None for main.
 
-    if not branch_schema_id and Branch is not None:
-        try:
-            from netbox_diode_plugin.models import Setting
-            settings = Setting.objects.first()
-            if settings and settings.branch:
-                branch_schema_id = settings.branch.schema_id
-                logger.debug(
-                    "Using default branch from settings: %s (%s)",
-                    settings.branch.name,
-                    branch_schema_id,
-                )
-        except Exception as e:
-            logger.warning("Could not retrieve default branch from settings: %s", e)
-
-    return branch_schema_id
+    netbox-branching activates the branch named in the X-NetBox-Branch header
+    for the whole request, so this is the branch the plan and the apply used.
+    A request without the header runs on main, also when the plugin has a
+    default branch. Reporting that default branch would record changes made
+    on main as changes on the branch; a caller that wants the default branch
+    sends it in the header.
+    """
+    if active_branch is None:
+        return None
+    return active_branch.get()
 
 
-def _add_branch_to_result(result, branch_schema_id):
-    """Attach branch info to a ChangeSetResult's change_set when a branch is set."""
-    if not branch_schema_id or Branch is None or result.change_set is None:
+def _add_branch_to_result(result, branch):
+    """Attach the branch a ChangeSetResult was computed on; main adds nothing."""
+    if branch is None or result.change_set is None:
         return
-    try:
-        branch = Branch.objects.get(schema_id=branch_schema_id)
-        result.change_set.branch = {"id": branch.schema_id, "name": branch.name}
-    except Branch.DoesNotExist:
-        logger.warning(
-            "Branch with ID %s does not exist",
-            _sanitize_for_log(branch_schema_id),
-        )
+    result.change_set.branch = {"id": branch.schema_id, "name": branch.name}
 
 
 @dataclass
@@ -351,8 +368,7 @@ class GenerateDiffView(views.APIView):
             )
 
         result = generate_changeset(original_entity_data, object_type)
-        branch_schema_id = _get_branch_schema_id(request)
-        _add_branch_to_result(result, branch_schema_id)
+        _add_branch_to_result(result, _active_branch())
 
         return Response(result.to_dict(), status=result.get_status_code())
 
@@ -382,7 +398,7 @@ class BulkPlanView(views.APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        branch_schema_id = _get_branch_schema_id(request)
+        branch = _active_branch()
 
         obj_token = enter_request_obj_cache()
         prechange_token = enter_prechange_cache()
@@ -390,7 +406,7 @@ class BulkPlanView(views.APIView):
             results = []
             for entry in entities:
                 entity_id = entry.get("id")
-                result = self._process_entity(entry, branch_schema_id)
+                result = self._process_entity(entry, branch)
                 result["id"] = entity_id
                 results.append(result)
         finally:
@@ -399,7 +415,7 @@ class BulkPlanView(views.APIView):
 
         return Response({"results": results})
 
-    def _process_entity(self, entry, branch_schema_id):
+    def _process_entity(self, entry, branch):
         """Process a single entity and return its result dict."""
         entity = entry.get("entity")
         object_type = entry.get("object_type")
@@ -435,7 +451,7 @@ class BulkPlanView(views.APIView):
 
         try:
             result = generate_changeset(original_entity_data, object_type)
-            _add_branch_to_result(result, branch_schema_id)
+            _add_branch_to_result(result, branch)
             return result.to_dict()
         except ChangeSetException as e:
             return ChangeSetResult(errors=e.errors).to_dict()
@@ -591,7 +607,7 @@ class BulkPlanApplyView(views.APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        branch_schema_id = _get_branch_schema_id(request)
+        branch = _active_branch()
 
         # Share the object-lookup and prechange caches across all entities in
         # the batch. Both caches are positive-only and request-scoped (single
@@ -613,7 +629,7 @@ class BulkPlanApplyView(views.APIView):
                 results = []
                 for entry in entities:
                     entity_id = entry.get("id")
-                    result = self._process_entity(entry, branch_schema_id, request)
+                    result = self._process_entity(entry, branch, request)
                     result["id"] = entity_id
                     results.append(result)
         finally:
@@ -632,7 +648,7 @@ class BulkPlanApplyView(views.APIView):
         errors = result.get("errors") or {}
         return bool(errors.get("plan") or errors.get("apply"))
 
-    def _process_entity(self, entry, branch_schema_id, request):
+    def _process_entity(self, entry, branch, request):
         """Plan-then-apply one entity. Returns a dict with change_set + plan/apply errors."""
         extracted = _extract_entity_data(entry)
         if extracted.error is not None:
@@ -642,7 +658,7 @@ class BulkPlanApplyView(views.APIView):
             extracted.entity_data,
             extracted.object_type,
             entry.get("id"),
-            branch_schema_id,
+            branch,
         )
         if plan_error is not None:
             return {"change_set": None, "errors": {"plan": plan_error}}
@@ -663,7 +679,8 @@ class BulkPlanApplyView(views.APIView):
         # backoff: cross-batch concurrent inserts to shared-lookup unique
         # indexes (dcim_site_slug_key, dcim_devicerole_name, ...) occasionally
         # deadlock under load, and a second attempt almost always succeeds
-        # because the contending transaction has finished by then.
+        # because the contending transaction has finished by then. Any other
+        # unexpected error also fails this entity alone, as in the plan phase.
         try:
             apply_result = _apply_one_changeset_with_retry(plan_result.change_set, request, entry.get("id"))
         except OperationalError as e:
@@ -681,6 +698,17 @@ class BulkPlanApplyView(views.APIView):
                 "change_set": change_set_dict,
                 "errors": {"apply": {"__all__": [_db_error_code(e)]}},
             }
+        except Exception:
+            # Caught outside the entity's atomic block, so its writes to the
+            # default database are rolled back.
+            logger.exception(
+                "apply phase failed for entity %s",
+                _sanitize_for_log(entry.get("id")),
+            )
+            return {
+                "change_set": change_set_dict,
+                "errors": {"apply": {"__all__": ["internal error"]}},
+            }
 
         if apply_result.errors:
             return {"change_set": change_set_dict, "errors": {"apply": apply_result.errors}}
@@ -694,11 +722,11 @@ class BulkPlanApplyView(views.APIView):
         return result
 
     @staticmethod
-    def _run_plan(entity_data, object_type, entry_id, branch_schema_id):
+    def _run_plan(entity_data, object_type, entry_id, branch):
         """Run the plan phase. Object + prechange caches are managed by _post."""
         try:
             result = generate_changeset(entity_data, object_type)
-            _add_branch_to_result(result, branch_schema_id)
+            _add_branch_to_result(result, branch)
             return result, None
         except ChangeSetException as e:
             return None, e.errors
@@ -710,6 +738,98 @@ class BulkPlanApplyView(views.APIView):
             return None, {"request": {"__all__": ["internal error"]}}
 
 
+def _content_length(request) -> int:
+    try:
+        return int(request.META.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        return 0
+
+
+class DeviceConfigView(views.APIView):
+    """
+    Deliver the configs that device entities carry to the config store.
+
+    Takes the bulk-plan request body; each entity must be a ``dcim.device`` with
+    ``config``. ``config_encoding: "gzip"`` means each blob is gzip-compressed
+    before its base64 encoding. Finds the existing device for each entity and hands its config to
+    the config store. Creates and changes no NetBox object. Always on main: the
+    config store's models are not branch-aware, so a branch header is refused.
+    """
+
+    authentication_classes = [DiodeOAuth2Authentication]
+    permission_classes = [IsAuthenticated, require_scopes(SCOPE_NETBOX_WRITE)]
+
+    def post(self, request, *args, **kwargs):
+        """Deliver a batch of device configs."""
+        try:
+            return self._post(request)
+        except RequestDataTooBig:
+            # DATA_UPLOAD_MAX_MEMORY_SIZE: the caller must send a smaller batch.
+            return Response(
+                {"errors": {"request": {"__all__": ["request body too large"]}}},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+        except Exception:
+            logger.exception("unexpected error in device-configs")
+            return Response(
+                {"errors": {"request": {"__all__": ["internal error"]}}},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+    def _post(self, request):
+        # Whether NetBox applies DATA_UPLOAD_MAX_MEMORY_SIZE before DRF reads the
+        # stream differs between NetBox versions; check it here so every version
+        # answers a large body the same way.
+        limit = django_settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+        if limit is not None and _content_length(request) > limit:
+            raise RequestDataTooBig("request body exceeded DATA_UPLOAD_MAX_MEMORY_SIZE")
+        entities = request.data.get("entities")
+        if not isinstance(entities, list) or len(entities) == 0:
+            return Response(
+                {"errors": {"request": {"entities": ["a non-empty list of entities is required"]}}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if _active_branch() is not None:
+            return Response(
+                {"errors": {"request": {"branch": ["device configs are stored on main only"]}}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        encoding = request.data.get("config_encoding") or device_config.ENCODING_IDENTITY
+        if encoding not in device_config.CONFIG_ENCODINGS:
+            return Response(
+                {"errors": {"request": {"config_encoding": [
+                    f"must be one of {', '.join(device_config.CONFIG_ENCODINGS)}"
+                ]}}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        handler = device_config.resolve_handler()
+        if handler is None:
+            no_handler = device_config.Delivery(device_config.STATUS_NO_HANDLER).to_dict()
+            return Response({"results": [{"id": e.get("id"), **no_handler} for e in entities]})
+
+        obj_token = enter_request_obj_cache()
+        prechange_token = enter_prechange_cache()
+        try:
+            results = [{"id": entry.get("id"), **self._deliver(handler, entry, encoding)} for entry in entities]
+        finally:
+            exit_prechange_cache(prechange_token)
+            exit_request_obj_cache(obj_token)
+        return Response({"results": results})
+
+    @staticmethod
+    def _deliver(handler, entry, encoding):
+        extracted = _extract_entity_data(entry)
+        if extracted.error is not None:
+            return device_config.Delivery(device_config.STATUS_ERROR, detail=str(extracted.error)).to_dict()
+        if extracted.object_type != device_config.DEVICE_OBJECT_TYPE:
+            return device_config.Delivery(
+                device_config.STATUS_ERROR,
+                detail=f"object_type must be {device_config.DEVICE_OBJECT_TYPE}",
+            ).to_dict()
+        return device_config.deliver(handler, extracted.entity_data, encoding).to_dict()
+
+
 class GetDefaultBranchView(views.APIView):
     """GetDefaultBranch view."""
 
@@ -717,23 +837,28 @@ class GetDefaultBranchView(views.APIView):
     permission_classes = [IsAuthenticated, require_scopes(SCOPE_NETBOX_READ)]
 
     def get(self, request, *args, **kwargs):
-        """Get default branch from settings."""
-        branch_data = None
+        """
+        Get the default branch from settings.
 
-        # Check for default branch in settings
-        if Branch is not None:
-            try:
-                from netbox_diode_plugin.models import Setting
-                settings = Setting.objects.first()
-                if settings and settings.branch:
-                    branch_data = {
-                        "id": settings.branch.schema_id,
-                        "name": settings.branch.name
-                    }
-                    logger.debug(
-                        f"Default branch from settings: {settings.branch.name} ({settings.branch.schema_id})"
-                    )
-            except Exception as e:
-                logger.warning(f"Could not retrieve default branch from settings: {e}")
+        Returns {"branch": null} when no default branch is set or branching is
+        not installed. A default branch that no longer exists is reported with
+        status "missing" and no id, so the caller can refuse to plan instead of
+        falling back to main. Any other error is not caught: the caller keeps
+        the last value it fetched.
+        """
+        if Branch is None:
+            return Response({"branch": None})
 
-        return Response({"branch": branch_data})
+        from netbox_diode_plugin.models import Setting
+
+        settings = Setting.objects.first()
+        if not settings or not settings.branch_id:
+            return Response({"branch": None})
+
+        try:
+            branch = Branch.objects.get(id=settings.branch_id)
+        except Branch.DoesNotExist:
+            logger.warning("default branch %s does not exist", settings.branch_id)
+            return Response({"branch": {"id": None, "name": None, "status": DEFAULT_BRANCH_MISSING}})
+
+        return Response({"branch": {"id": branch.schema_id, "name": branch.name, "status": branch.status}})

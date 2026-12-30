@@ -6,6 +6,7 @@ from unittest import mock
 from core.models import ObjectChange
 from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Site, VirtualChassis
 from django.test import SimpleTestCase
+from netbox.models.features import ChangeLoggingMixin
 from utilities.testing import APITestCase
 
 from netbox_diode_plugin.api import matcher
@@ -14,6 +15,10 @@ from netbox_diode_plugin.api.authentication import DiodeOAuth2Authentication
 from netbox_diode_plugin.api.matcher import _PRE_SAVE_MATCH_BIND_ONLY
 from netbox_diode_plugin.api.transformer import _IS_CIRCULAR_REFERENCE
 from netbox_diode_plugin.plugin_config import get_diode_user
+
+# NetBox 4.7.6 began giving a prechange snapshot, read from the database, to any
+# existing row saved without one.
+NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES = hasattr(ChangeLoggingMixin, "snapshot_from_db")
 
 
 class VirtualChassisIngestE2ETests(APITestCase):
@@ -261,6 +266,11 @@ class VirtualChassisIngestE2ETests(APITestCase):
         # re-read: an 'update' row, with no prechange.
         # test_module_adoption pins the same branch on the shape where that
         # gate actually drops the row.
+        #
+        # NetBox 4.7.6 took that decision upstream: a row saved without a
+        # snapshot is given one from the database, so from there on the update
+        # carries the state it replaced -- the membership and the position 1
+        # the chassis signal had already written.
         dev = Device.objects.get(name="vce-sw1")
         dev_change = ObjectChange.objects.filter(
             changed_object_type__app_label="dcim",
@@ -269,7 +279,18 @@ class VirtualChassisIngestE2ETests(APITestCase):
         ).order_by("pk").last()
         self.assertIsNotNone(dev_change, "the deferred update recorded no change at all")
         self.assertEqual(dev_change.action, "update", dev_change)
-        self.assertIsNone(dev_change.prechange_data, dev_change)
+        if NETBOX_SNAPSHOTS_UNSNAPSHOTTED_SAVES:
+            self.assertIsNotNone(dev_change.prechange_data, dev_change)
+            self.assertEqual(
+                dev_change.prechange_data.get("virtual_chassis"), vc.pk,
+                dev_change.prechange_data,
+            )
+            self.assertEqual(
+                dev_change.prechange_data.get("vc_position"), 1, dev_change.prechange_data)
+            self.assertEqual(
+                dev_change.postchange_data.get("vc_position"), 3, dev_change.postchange_data)
+        else:
+            self.assertIsNone(dev_change.prechange_data, dev_change)
         self.assertEqual(
             dev_change.postchange_data.get("virtual_chassis"), vc.pk,
             dev_change.postchange_data,

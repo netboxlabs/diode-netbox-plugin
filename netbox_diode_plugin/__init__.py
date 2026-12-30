@@ -19,6 +19,7 @@ class NetBoxDiodePluginConfig(PluginConfig):
     max_version = "4.7.99"
     middleware = [
         "netbox_diode_plugin.api.profile.DiodeProfileMiddleware",
+        "netbox_diode_plugin.api.customfield_version.CustomFieldVersionMiddleware",
     ]
     default_settings = {
         # Default Diode gRPC target for communication with Diode server
@@ -74,10 +75,13 @@ class NetBoxDiodePluginConfig(PluginConfig):
         #
         # apply_bypass_customfield_query_cache: install a process-level
         # cache for CustomField.objects.get_for_model. NetBox's built-in
-        # cache is request-scoped and misses for models with no custom
-        # fields (empty-QuerySet truthiness bug), so under load every
-        # instance.clean()/save() re-queries extras_customfield. Cache
-        # is invalidated on CustomField post_save/post_delete signals.
+        # cache is request-scoped, and before NetBox 4.6.8 (#22877) it
+        # also missed for models with no custom fields, so under load
+        # every instance.clean()/save() re-queried extras_customfield.
+        # Invalidated with the plugin's other custom field caches: at
+        # once in the process that saved a CustomField, and in every
+        # other worker on its next plugin API request
+        # (api/customfield_version.py).
         #
         # apply_buffer_change_logging: keep the audit trail intact but
         # cut the per-save change-logging cost. During apply,
@@ -106,6 +110,16 @@ class NetBoxDiodePluginConfig(PluginConfig):
         "apply_buffer_change_logging": False,
         "apply_buffer_counter_updates": False,
 
+        # plan_combine_relation_reads: when planning, read an existing row
+        # with fewer queries. Parent ids are taken from the row's own columns
+        # instead of loading each parent, and all its many-to-many ids (tags
+        # included) come in one query instead of one per relation. The
+        # planned result is the same; on a re-sent interface the read drops
+        # from five queries to one. Relations to content types, and reverse
+        # or generic relations, are read as before. On by default; set it to
+        # False to go back to the previous read.
+        "plan_combine_relation_reads": True,
+
         # Per-entity retry on Postgres deadlock (SQLSTATE 40P01) during
         # the apply phase of /bulk-plan-apply. Cross-batch concurrent
         # writes for shared-lookup unique indexes (dcim_site_slug_key,
@@ -114,6 +128,12 @@ class NetBoxDiodePluginConfig(PluginConfig):
         # entity would otherwise fail. Setting >0 retries the apply
         # with small jittered backoff. Set to 0 to disable retries.
         "apply_deadlock_max_retries": 2,
+
+        # device_config_handler: dotted path of the callable, provided by a
+        # config store plugin, that stores the configs device-configs/
+        # receives. Unset, the endpoint answers no_handler and stores nothing.
+        # Set it only where that plugin is installed.
+        "device_config_handler": None,
     }
 
     def ready(self):

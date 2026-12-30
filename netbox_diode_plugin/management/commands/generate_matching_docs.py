@@ -4,11 +4,11 @@
 from dataclasses import dataclass
 from typing import Optional
 
-from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from netbox_diode_plugin.api.differ import extract_supported_models
 from netbox_diode_plugin.api.matcher import (
+    _FALLBACK_MATCHERS,
     _LOGICAL_MATCHERS,
     ObjectMatchCriteria,
     get_model_matchers,
@@ -25,7 +25,7 @@ class MatcherInfo:
     description: str | None = None
     matcher_type: str = "ObjectMatchCriteria"
     version_constraints: str | None = None
-    matcher_source: str = "logical"  # "logical" or "builtin"
+    matcher_source: str = "logical"  # "logical", "builtin" or "fallback"
 
 
 class Command(BaseCommand):
@@ -80,6 +80,12 @@ class Command(BaseCommand):
 
         # Handle AutoSlugMatcher
         if hasattr(matcher, 'slug_field') and matcher.slug_field:
+            scope_fields = getattr(matcher, 'scope_fields', ())
+            if scope_fields:
+                return (
+                    f"Matches on auto-generated slug field: {matcher.slug_field} within the payload's "
+                    f"{', '.join(scope_fields)} (rows with an empty scope also match)"
+                )
             return f"Matches on auto-generated slug field: {matcher.slug_field}"
 
         # Handle builtin unique field matchers
@@ -132,6 +138,8 @@ class Command(BaseCommand):
 
         class_field_map = {
             "RackReservationUnitOverlapMatcher": ["rack", "units"],
+            # The payload fields it reads: the model is compared with existing part numbers.
+            "PartNumberFallbackMatcher": ["manufacturer", "model"],
             "RackSiteNameMatcher": ["site", "name"],
             "VirtualChassisNameMatcher": ["name"],
         }
@@ -185,8 +193,8 @@ class Command(BaseCommand):
             matcher_infos = []
 
             for matcher in matchers:
-                # Skip logical matchers as they're already handled
-                if matcher.name.startswith('logical_'):
+                # Skip logical and fallback matchers as they're handled separately
+                if matcher.name.startswith(('logical_', 'fallback_')):
                     continue
 
                 # Extract fields for builtin matchers
@@ -214,16 +222,38 @@ class Command(BaseCommand):
 
         return documentation
 
+    def analyze_fallback_matchers(self) -> dict[str, list[MatcherInfo]]:
+        """Analyze the fallback matchers, consulted after every other matcher."""
+        documentation = {}
+
+        for object_type, matcher_factory in _FALLBACK_MATCHERS.items():
+            documentation[object_type] = [
+                MatcherInfo(
+                    name=matcher.name,
+                    fields=self.get_matcher_fields(matcher),
+                    condition=None,
+                    description=self.get_matcher_description(matcher),
+                    matcher_type=matcher.__class__.__name__,
+                    version_constraints=self.get_version_constraints(matcher),
+                    matcher_source="fallback",
+                )
+                for matcher in matcher_factory()
+            ]
+
+        return documentation
+
     def combine_matchers(
         self,
         logical_docs: dict[str, list[MatcherInfo]],
         builtin_docs: dict[str, list[MatcherInfo]],
+        fallback_docs: dict[str, list[MatcherInfo]] | None = None,
     ) -> dict[str, list[MatcherInfo]]:
-        """Combine logical and builtin matchers into a single documentation structure."""
+        """Combine logical, builtin and fallback matchers, in that order of precedence."""
         combined = {}
+        fallback_docs = fallback_docs or {}
 
         # Get all object types
-        all_object_types = set(logical_docs.keys()) | set(builtin_docs.keys())
+        all_object_types = set(logical_docs.keys()) | set(builtin_docs.keys()) | set(fallback_docs.keys())
 
         for object_type in all_object_types:
             matchers = []
@@ -236,21 +266,17 @@ class Command(BaseCommand):
             if object_type in builtin_docs:
                 matchers.extend(builtin_docs[object_type])
 
+            # Fallback matchers run only after every other matcher missed
+            if object_type in fallback_docs:
+                matchers.extend(fallback_docs[object_type])
+
             if matchers:
                 combined[object_type] = matchers
 
         return combined
 
-    def generate_markdown_table(self, docs: dict[str, list[MatcherInfo]], netbox_version: str | None = None) -> str:
-        """
-        Generate a markdown table from the documentation.
-
-        Builtin matchers are derived from the model constraints of the NetBox
-        release the command runs on, so the document is scoped to that release:
-        its version is stamped in the header and on every builtin row that has
-        no plugin-side version gate. Logical matchers carry the plugin's own
-        min/max gates, which hold across releases.
-        """
+    def generate_markdown_table(self, docs: dict[str, list[MatcherInfo]]) -> str:
+        """Generate a markdown table from the documentation."""
         markdown = []
         markdown.append("# NetBox Diode Plugin - Object Matching Criteria")
         markdown.append("")
@@ -259,25 +285,18 @@ class Command(BaseCommand):
             "The matchers will be applied in the order of their precedence, unttil one of them matches."
         )
         markdown.append("")
-        if netbox_version:
-            markdown.append(f"Generated on NetBox {netbox_version}.")
-            markdown.append("")
-            markdown.append(
-                "Builtin matchers are derived from that release's model constraints and are listed as they exist "
-                "there. Other NetBox releases the plugin supports may declare the same identity through different "
-                "constraints (for example, NetBox 4.7 replaced conditional constraint pairs such as "
-                "`name where parent is NULL` with single `nulls_distinct=False` constraints); the matcher derives "
-                "whichever form the running release declares. In the Version Constraints column, "
-                "\"NetBox <version>\" on a builtin row means the row reflects that release; a version range on a "
-                "logical row is the plugin's own gate."
-            )
-            markdown.append("")
         markdown.append("## Matcher Types")
         markdown.append("")
         markdown.append("- **Logical Matchers**: Custom matching criteria that represent likely user intent")
         markdown.append(
             "- **Builtin Matchers**: Automatically generated from NetBox model constraints "
             "(unique fields, unique constraints, custom fields, auto-slugs)"
+        )
+        markdown.append(
+            "- **Fallback Matchers**: Consulted only when planning, after every other matcher misses. What they find is "
+            "bound without being written to, and so is a device type of the payload's manufacturer, found by any "
+            "matcher, whose part number is the payload's model while its own model is neither that model nor a "
+            "placeholder"
         )
         markdown.append("")
 
@@ -306,12 +325,7 @@ class Command(BaseCommand):
                 fields_str = ", ".join(matcher.fields).replace("|", "\\|") if matcher.fields else ""
                 condition_str = matcher.condition.replace("|", "\\|") if matcher.condition and matcher.condition != "None" else "N/A"
                 description = matcher.description.replace("|", "\\|") if matcher.description else "N/A"
-                if matcher.version_constraints:
-                    version_str = matcher.version_constraints.replace("|", "\\|")
-                elif netbox_version and matcher.matcher_source == "builtin":
-                    version_str = f"NetBox {netbox_version}"
-                else:
-                    version_str = "All versions"
+                version_str = matcher.version_constraints.replace("|", "\\|") if matcher.version_constraints else "All versions"
 
                 markdown.append(
                     f"| {name} | {precedence} | {matcher_type} | {fields_str} | {condition_str} | {description} | {version_str} |"
@@ -321,13 +335,6 @@ class Command(BaseCommand):
 
         return "\n".join(markdown)
 
-    @staticmethod
-    def get_netbox_version() -> str | None:
-        """The running NetBox release, or None when it cannot be read."""
-        release = getattr(settings, "RELEASE", None)
-        version = getattr(release, "version", None) or getattr(settings, "VERSION", None)
-        return str(version) if version else None
-
     def handle(self, *args, **options):
         """Handle the command execution."""
         self.stdout.write("Analyzing logical matching criteria...")
@@ -336,10 +343,12 @@ class Command(BaseCommand):
         self.stdout.write("Analyzing builtin matching criteria...")
         builtin_docs = self.analyze_builtin_matchers()
 
+        self.stdout.write("Analyzing fallback matching criteria...")
+        fallback_docs = self.analyze_fallback_matchers()
+
         self.stdout.write("Combining matchers...")
-        combined_docs = self.combine_matchers(logical_docs, builtin_docs)
+        combined_docs = self.combine_matchers(logical_docs, builtin_docs, fallback_docs)
 
         self.stdout.write("Generating markdown documentation...")
-        markdown_content = self.generate_markdown_table(
-            combined_docs, netbox_version=self.get_netbox_version())
+        markdown_content = self.generate_markdown_table(combined_docs)
         self.stdout.write(markdown_content)

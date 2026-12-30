@@ -8,6 +8,7 @@ import logging
 import time
 from dataclasses import dataclass
 from functools import cache, lru_cache
+from typing import ClassVar
 
 import netaddr
 from django.contrib.contenttypes.fields import ContentType
@@ -18,10 +19,10 @@ from django.db.models import Count, F, Value
 from django.db.models.fields import SlugField
 from django.db.models.lookups import Exact
 from django.db.models.query_utils import Q
-from django.db.models.signals import post_delete, post_save
 from extras.models.customfields import CustomField
 from netbox.plugins import get_plugin_config
 
+from . import customfield_version
 from .common import NON_FIELD_ERRORS, VC_MEMBER_HINT, ChangeSetException, UnresolvedReference
 from .compat import in_version_range
 from .plugin_utils import content_type_id, get_object_type, get_object_type_model
@@ -1223,6 +1224,147 @@ _LOGICAL_MATCHERS = {
     ],
 }
 
+# Matchers consulted only after every other matcher for a type has missed. They
+# rescue a payload that names an existing row by a field that is not its
+# identity, so the transformer binds what they find without writing to it (see
+# binds_without_writing).
+_FALLBACK_MATCHERS = {
+    "dcim.devicetype": lambda: [
+        PartNumberFallbackMatcher(
+            model_class=get_object_type_model("dcim.devicetype"),
+            name="fallback_devicetype_part_number",
+        ),
+    ],
+}
+
+# Values producers send when they could not identify the part; never a key.
+_PART_NUMBER_PLACEHOLDERS = frozenset({"unknown", "n/a", "none", "-"})
+
+# Set on a row a fallback matcher returned, so the transformer knows the payload
+# named that row's part rather than the row itself.
+_FALLBACK_MATCH_ATTR = "_diode_matched_by_fallback"
+
+
+def _as_stored_text(value) -> str | None:
+    """
+    The text a device type field stores for value, or None for a value NetBox rejects.
+
+    Its serializer stores a string or a number as its stripped text and rejects
+    anything else, booleans included, so a part number sent as 123 is "123".
+    """
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return None
+    return str(value).strip()
+
+
+def _usable_part_value(value) -> str | None:
+    """The stored text of a value that can identify a part, or None for blanks, placeholders and rejected values."""
+    text = _as_stored_text(value)
+    if not text or text.lower() in _PART_NUMBER_PLACEHOLDERS:
+        return None
+    return text
+
+
+def _part_number_agrees(data: dict, key: str) -> bool:
+    """
+    Whether the payload's part number leaves key as the part it names.
+
+    A missing, null, blank or placeholder part number says nothing and agrees,
+    and a usable one agrees when it is key. One NetBox would reject never does,
+    so that payload is written, and fails validation, as it always has.
+    """
+    value = data.get("part_number")
+    if value is None:
+        return True
+    if _as_stored_text(value) is None:
+        return False
+    return _usable_part_value(value) in (None, key)
+
+
+def part_number_key(data: dict) -> str | None:
+    """
+    The value a payload is matched against existing part numbers by: its usable model, or None.
+
+    Blank and placeholder models give no key. An asserted part_number is never a
+    key either: a payload with a model of its own is naming that model, so a type
+    it means to create is never bound to a different model that happens to share
+    the part number.
+    """
+    return _usable_part_value(data.get("model"))
+
+
+def has_fallback(object_type: str) -> bool:
+    """Whether object_type has a fallback tier."""
+    return object_type in _FALLBACK_MATCHERS
+
+
+def fallback_candidate_part(model, part_number) -> str | None:
+    """
+    The part number a device type with this model and part number is a fallback candidate for, or None.
+
+    Both are read as NetBox stores them. A type named "Unknown" and the like
+    stands for unidentified hardware, not for the part, and a type named after
+    its part is the model matcher's; neither is ever a candidate.
+    """
+    part = _usable_part_value(part_number)
+    name = _usable_part_value(model)
+    if part is None or name is None or name == part:
+        return None
+    return part
+
+
+def forget_cached_answers(object_type: str) -> None:
+    """
+    Drop the request-cached answers for object_type, after a row of it was written.
+
+    One bulk request plans and applies many entities under a single request
+    cache, which holds rows as they were read. For a type with a fallback, what
+    a later lookup binds depends on the rows as they are now: another type
+    carrying the same part number or named after it changes the fallback's
+    answer, and a row whose own part number changed may no longer be bound
+    without writing. Every answer for the type is looked up again; other types
+    keep theirs.
+    """
+    if object_type not in _FALLBACK_MATCHERS:
+        return
+    req_cache = _request_obj_cache.get(None)
+    if not req_cache:
+        return
+    model_class = get_object_type_model(object_type)
+    stale = [key for key, value in req_cache.items() if isinstance(value, model_class)]
+    for key in stale:
+        del req_cache[key]
+
+
+def binds_without_writing(object_type: str, data: dict, existing) -> bool:
+    """
+    Whether a matched row is the part the payload names rather than the row it names.
+
+    The payload is then bound to the row and nothing is written to it, so a
+    curated model is never renamed to a part number. That holds when a fallback
+    matcher found the row, and when another matcher (by slug, say) found a row
+    of the payload's manufacturer that the fallback would take for the payload's
+    model: discovery reports the part ID as the model. Any other match is diffed
+    and written as before: a slug naming the row with its own model, a type named
+    after a placeholder, which the payload now identifies, a row addressed by
+    netbox_id, which never reaches this check, and a payload whose part number
+    names another part, as it does for the fallback matcher, or is a value NetBox
+    rejects.
+    """
+    if object_type not in _FALLBACK_MATCHERS:
+        return False
+    if getattr(existing, _FALLBACK_MATCH_ATTR, False):
+        return True
+    model_key = part_number_key(data)
+    return (
+        model_key is not None
+        and _part_number_agrees(data, model_key)
+        and getattr(existing, "manufacturer_id", None) == data.get("manufacturer")
+        and fallback_candidate_part(getattr(existing, "model", None), getattr(existing, "part_number", None))
+        == model_key
+    )
+
+
 @dataclass
 class ObjectMatchCriteria:
     """
@@ -1279,6 +1421,15 @@ class ObjectMatchCriteria:
         return frozenset(refs)
 
     @cache
+    def _absent_means_null(self, field_name: str) -> bool:
+        """Return True when an absent value for the field is NULL: a relation, a nullable column, or not a model field."""
+        try:
+            field = self.model_class._meta.get_field(field_name)
+        except FieldDoesNotExist:
+            return True
+        return bool(field.is_relation or field.null)
+
+    @cache
     def _get_insensitive_refs(self) -> set[str]:
         """
         Returns a set of all field names that should be compared in a case insensitive manner.
@@ -1307,6 +1458,12 @@ class ObjectMatchCriteria:
         real criteria are potentially complex...
         """
         if not self.has_required_fields(data):
+            return None
+
+        # A NOT NULL scalar (slug, name) is unknown when absent, not NULL; skip this constraint.
+        if self.nulls_not_distinct and any(
+            data.get(f) in (None, "") and not self._absent_means_null(f) for f in self._get_refs()
+        ):
             return None
 
         if self.condition:
@@ -2328,6 +2485,68 @@ def _ip_only(value: str) -> str|None:
     return value
 
 @dataclass
+class PartNumberFallbackMatcher:
+    """Match the type whose part number is the payload's model."""
+
+    model_class: type[models.Model]
+    name: str
+
+    min_version: str | None = None
+    max_version: str | None = None
+
+    # Marks the fallback tier for find_existing_object: its answers are tagged,
+    # kept out of the cache shared across requests (a cached answer would outlive
+    # an edit to the row's part number), and skipped by apply-time lookups.
+    is_fallback: ClassVar[bool] = True
+
+    def has_required_fields(self, data: dict) -> bool:
+        """
+        A manufacturer and a usable model, not contradicted by an asserted part number.
+
+        A payload asserting a different part number names another part, an
+        airflow or licence variant for instance, so it is left to create its type.
+        """
+        key = part_number_key(data)
+        return "manufacturer" in data and key is not None and _part_number_agrees(data, key)
+
+    def fingerprint(self, data: dict) -> None:
+        """Abstain: a part number is not identity, so in-batch nodes never merge on it."""
+
+    def build_queryset(self, data: dict) -> models.QuerySet | None:
+        """Types of this manufacturer whose part number contains the key; resolve keeps the candidates."""
+        if not self.has_required_fields(data):
+            return None
+        manufacturer = data.get("manufacturer")
+        if not isinstance(manufacturer, int) or isinstance(manufacturer, bool):
+            return None
+        # A stored part number that is the key once stripped contains it. Which
+        # rows are candidates is decided in resolve, by the rule the transformer
+        # applies to the rows a changeset writes, so the two never disagree.
+        return self.model_class.objects.filter(manufacturer_id=manufacturer, part_number__contains=part_number_key(data))
+
+    def resolve(self, queryset: models.QuerySet, data: dict):
+        """One candidate binds; several bind nothing, since part_number is not unique."""
+        key = part_number_key(data)
+        rows = []
+        for row in queryset.order_by("pk"):
+            if fallback_candidate_part(row.model, row.part_number) == key:
+                rows.append(row)
+                if len(rows) == 10:
+                    break
+        if len(rows) == 1:
+            return rows[0]
+        if rows:
+            # Left unmatched, the ingest creates the type exactly as it did
+            # before this matcher existed.
+            logger.warning(
+                "dcim.devicetype part number %r matches %s device types, binding none: %s",
+                part_number_key(data), f"{len(rows)} or more" if len(rows) == 10 else len(rows),
+                "; ".join(f"pk={r.pk} model={r.model!r}" for r in rows),
+            )
+        return None
+
+
+@dataclass
 class AutoSlugMatcher:
     """A special matcher that tries to match on auto generated slugs."""
 
@@ -2337,6 +2556,7 @@ class AutoSlugMatcher:
 
     min_version: str | None = None
     max_version: str | None = None
+    scope_fields: tuple[str, ...] = ()
 
     def fingerprint(self, data: dict) -> str|None:
         """Fingerprint the custom field value."""
@@ -2350,7 +2570,7 @@ class AutoSlugMatcher:
         return hash((self.model_class.__name__, self.name, slug.value))
 
     def build_queryset(self, data: dict) -> models.QuerySet:
-        """Build a queryset for the custom field."""
+        """Build a queryset for the auto slug, kept inside the scope the payload names."""
         if not self.has_required_fields(data):
             return None
 
@@ -2358,7 +2578,44 @@ class AutoSlugMatcher:
         if slug is None:
             return None
 
-        return self.model_class.objects.filter(**{f'{self.slug_field}': str(slug.value)})
+        qs = self.model_class.objects.filter(**{f'{self.slug_field}': str(slug.value)})
+        # Never bind a row whose scope holds a different value; NULL-scoped rows stay adoptable.
+        for field_name in self.scope_fields:
+            value = data.get(field_name)
+            if value is None:
+                continue
+            field = self.model_class._meta.get_field(field_name)
+            if isinstance(value, UnresolvedReference | dict):
+                if not field.null:
+                    return None
+                qs = qs.filter(**{f"{field_name}__isnull": True})
+                continue
+            if field.is_relation and field.related_model == ContentType:
+                value = content_type_id(value)
+            scoped = Q(**{field_name: value})
+            if field.null:
+                scoped |= Q(**{f"{field_name}__isnull": True})
+            qs = qs.filter(scoped)
+        return qs
+
+    def resolve(self, q: models.QuerySet, data: dict) -> models.Model | None:
+        """Prefer the row in the payload's scope over a NULL-scoped one, then the lowest pk."""
+        ordering = [F(f).asc(nulls_last=True) for f in self.scope_fields if data.get(f) is not None]
+        return q.order_by(*ordering, "pk").first()
+
+    def cacheable(self, row: models.Model, data: dict) -> bool:
+        """
+        Whether the lookup caches, shared and per request, may keep this answer.
+
+        Not when the row's scope is empty where the payload names one: a same-slug
+        row created later in that scope wins in resolve, and a cache hit skips resolve.
+        """
+        meta = self.model_class._meta
+        return all(
+            getattr(row, meta.get_field(f).attname) is not None
+            for f in self.scope_fields
+            if data.get(f) is not None
+        )
 
     def has_required_fields(self, data: dict) -> bool:
         """Returns True if the data given contains a value for all fields referenced by the constraint."""
@@ -2388,12 +2645,7 @@ def _get_custom_field_matchers(model_class) -> tuple:
     )
 
 
-def _on_custom_field_change(**kwargs):
-    _get_custom_field_matchers.cache_clear()
-
-
-post_save.connect(_on_custom_field_change, sender=CustomField)
-post_delete.connect(_on_custom_field_change, sender=CustomField)
+customfield_version.register(_get_custom_field_matchers.cache_clear)
 
 
 def get_model_matchers(model_class) -> list:
@@ -2402,7 +2654,26 @@ def get_model_matchers(model_class) -> list:
     matchers += _get_model_matchers(model_class)
     matchers += _get_custom_field_matchers(model_class)
     matchers += _get_autoslug_matchers(model_class)
+    matchers += _get_fallback_matchers(model_class)
     return matchers
+
+@lru_cache(maxsize=256)
+def _get_fallback_matchers(model_class) -> list:
+    object_type = get_object_type(model_class)
+    return [
+        x for x in _FALLBACK_MATCHERS.get(object_type, lambda: [])()
+        if in_version_range(x.min_version, x.max_version)
+    ]
+
+def _slug_scope_fields(model_class, slug_field) -> tuple[str, ...]:
+    """Return the other fields of the unique constraints that include the slug; none when the slug is unique on its own."""
+    if slug_field.unique:
+        return ()
+    scope = set()
+    for constraint in model_class._meta.constraints:
+        if isinstance(constraint, models.UniqueConstraint) and slug_field.name in constraint.fields:
+            scope.update(f for f in constraint.fields if f != slug_field.name)
+    return tuple(sorted(scope))
 
 @lru_cache(maxsize=256)
 def _get_autoslug_matchers(model_class) -> list:
@@ -2414,6 +2685,7 @@ def _get_autoslug_matchers(model_class) -> list:
                     model_class=model_class,
                     slug_field=field.name,
                     name=f"unique_autoslug_{field.name}",
+                    scope_fields=_slug_scope_fields(model_class, field),
                 )
             )
             break
@@ -2512,12 +2784,13 @@ def _get_refs(expr) -> set[str]:
         logger.warning(f"Unhandled expression type for _get_refs: {type(expr)}")
     return refs
 
-def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
+def _fingerprint_all(data: dict, object_type: str|None = None) -> int|None:
     """
     Returns a fingerprint of the data based on all fields.
 
     Data should be a (flattened) dictionary of field values.
     This ignores any fields that start with an underscore.
+    A list keeps its order: the same items in another order are another value.
     """
     if data is None:
         return None
@@ -2529,7 +2802,7 @@ def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
                 continue
             values.append(k)
             if isinstance(v, list | tuple):
-                values.extend(sorted(_as_tuples(v)))
+                values.append(_as_tuples(v))
             elif isinstance(v, dict):
                 values.append(_fingerprint_all(v))
             else:
@@ -2541,10 +2814,16 @@ def _fingerprint_all(data: dict, object_type: str|None = None) -> str:
         raise
 
 def _as_tuples(vs):
-    if isinstance(vs, list):
+    """
+    Returns a hashable form of a value.
+
+    A list keeps its order. A dict is sorted by key, because key order never matters.
+    Nothing compares two items of a list, so a list may mix value types.
+    """
+    if isinstance(vs, list | tuple):
         return tuple(_as_tuples(v) for v in vs)
     if isinstance(vs, dict):
-        return tuple((k, _as_tuples(v)) for k, v in vs.items())
+        return tuple((k, _as_tuples(vs[k])) for k in sorted(vs))
     return vs
 
 def fingerprints(data: dict, object_type: str) -> list[str]:
@@ -2628,12 +2907,16 @@ def _find_obj_cache_key(data: dict, object_type: str) -> str | None:
     return f"diode:fobj:{key_hash}"
 
 
-def find_existing_object(data: dict, object_type: str): # noqa: C901
+def find_existing_object(data: dict, object_type: str, fallback: bool = False): # noqa: C901
     """
     Find an existing object that matches the given data.
 
     Uses all object match criteria to look for an existing
     object. Returns the first match found.
+
+    The fallback tier is opt-in: only planning asks for it (fallback=True). A
+    lookup asking whether a row with this identity already exists must not
+    consult it, since a row found by part number never is one.
 
     Returns the object if found, otherwise None.
     """
@@ -2649,8 +2932,14 @@ def find_existing_object(data: dict, object_type: str): # noqa: C901
     cache_key = _find_obj_cache_key(data, object_type) if cache_ttl > 0 else None
 
     req_cache = _request_obj_cache.get(None)
-    if req_cache is not None and cache_key is not None and cache_key in req_cache:
-        cached = req_cache[cache_key]
+    cached = req_cache.get(cache_key) if req_cache is not None and cache_key is not None else None
+    if cached is not None and getattr(cached, _FALLBACK_MATCH_ATTR, False) and (
+        not fallback or data.get("custom_fields")
+    ):
+        # A fallback answer is not an identity match, and the key leaves out
+        # custom fields, which unique custom-field matchers read before it.
+        cached = None
+    if cached is not None:
         if ctx:
             ctx.record_timing("find_obj", (time.monotonic() - start) * 1000)
             ctx.increment("find_obj_found")
@@ -2668,8 +2957,11 @@ def find_existing_object(data: dict, object_type: str): # noqa: C901
                 django_cache.delete(cache_key)
                 django_cache.delete(_find_obj_rev_key(object_type, cached_id))
 
+    matched_by = None
     if not cache_hit:
         for matcher in get_model_matchers(model_class):
+            if not fallback and getattr(matcher, "is_fallback", False):
+                continue
             if not matcher.has_required_fields(data):
                 continue
             q = matcher.build_queryset(data)
@@ -2687,13 +2979,19 @@ def find_existing_object(data: dict, object_type: str): # noqa: C901
                 existing = q.order_by('pk').first()
             if existing is not None:
                 result = existing
+                matched_by = matcher
                 break
 
-        if cache_key and result is not None:
+    cacheable = getattr(matched_by, "cacheable", None)
+    keep = result is not None and (cacheable is None or cacheable(result, data))
+    if not cache_hit:
+        if getattr(matched_by, "is_fallback", False):
+            setattr(result, _FALLBACK_MATCH_ATTR, True)
+        elif cache_key and keep:
             django_cache.set(cache_key, result.id, cache_ttl)
             django_cache.set(_find_obj_rev_key(object_type, result.id), cache_key, cache_ttl)
 
-    if req_cache is not None and cache_key is not None and result is not None:
+    if req_cache is not None and cache_key is not None and keep:
         req_cache[cache_key] = result
 
     if ctx:
