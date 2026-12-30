@@ -5,16 +5,22 @@
 
 import copy
 import logging
+from contextlib import nullcontext
 from enum import Enum
+from functools import lru_cache
 
+from dcim.models import Module, ModuleBay, ModuleBayTemplate, ModuleType
+from dcim.models.device_component_templates import ModularComponentTemplateModel
 from django.core.exceptions import ObjectDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import models, transaction
 from django.db.utils import IntegrityError
 from netbox.models.features import ChangeLoggingMixin
 from rest_framework.exceptions import ValidationError as ValidationError
+from rest_framework.serializers import as_serializer_error
 from utilities.exceptions import AbortRequest
 
-from .change_log_buffer import snapshot_for_apply
+from .change_log_buffer import record_adopted_ports, snapshot_for_apply
 from .common import (
     MATCH_ONLY_TYPES,
     NON_FIELD_ERRORS,
@@ -1229,6 +1235,85 @@ def _find_existing_object_or_none(data: dict, object_type: str):
         return None
 
 
+@lru_cache(maxsize=1)
+def _module_component_templates() -> tuple:
+    """The template models a module type can hold, as this NetBox version defines them."""
+    return tuple(
+        relation.related_model for relation in ModuleType._meta.related_objects
+        if issubclass(relation.related_model, ModularComponentTemplateModel)
+    )
+
+
+def _module_component_name_taken(template_model, module) -> bool:
+    """Whether a template of this kind names a component the device already has outside any module."""
+    templates = template_model.objects.filter(module_type=module.module_type_id)
+    return template_model.component_model.objects.filter(
+        device=module.device_id,
+        module__isnull=True,
+        name__in=[template.resolve_name(module) for template in templates],
+    ).exists()
+
+
+def _module_adopts_ports(data: dict) -> bool:
+    """
+    Whether a new module has to take over ports its device already has.
+
+    NetBox creates a module's ports from its type's templates, and refuses the
+    module when the device already has a port of that name -- which it does
+    whenever discovery reported the ports first. NetBox can adopt them instead,
+    but that option also takes module bays, and those are named once per module
+    rather than once per device: a card in bay 1 whose type has an inner bay 1
+    would take the very bay it sits in. So it is asked for only when a port
+    name is taken and no bay name is; every other create is left as it was.
+
+    References or placeholders NetBox cannot resolve answer False, so that the
+    error reported is the one NetBox gives for them.
+    """
+    kinds = _module_component_templates()
+    try:
+        # One query for all kinds: a type discovery created has no templates.
+        present = ModuleType.objects.filter(pk=data.get("module_type")).values_list(*(
+            models.Exists(kind.objects.filter(module_type=models.OuterRef("pk"))) for kind in kinds
+        )).first() or ()
+        kinds = [kind for kind, exists in zip(kinds, present) if exists]
+        if not any(kind is not ModuleBayTemplate for kind in kinds):
+            return False
+        module = Module(
+            device_id=data.get("device"),
+            module_bay=ModuleBay.objects.get(pk=data.get("module_bay")),
+            module_type_id=data["module_type"],
+        )
+        taken = [kind for kind in kinds if _module_component_name_taken(kind, module)]
+    except (AbortRequest, ObjectDoesNotExist, TypeError, ValueError) as e:
+        logger.debug(f"cannot tell which ports a new module would create: {e}")
+        return False
+    return bool(taken) and ModuleBayTemplate not in taken
+
+
+def _adopting_module_serializer(data: dict, serializer_class) -> tuple:
+    """
+    The data and serializer that make NetBox save a module with its adopt option.
+
+    NetBox 4.6 and later take the option in the payload. Earlier versions have
+    it on the model only, where it must be set before the first save.
+    """
+    if "adopt_components" in serializer_class._declared_fields:
+        return {**data, "adopt_components": True}, serializer_class
+
+    class AdoptingModuleSerializer(serializer_class):
+        class Meta(serializer_class.Meta):
+            pass
+
+        def create(self, validated_data):
+            tags = validated_data.pop("tags", None)
+            instance = Module(**validated_data)
+            instance._adopt_components = True
+            instance.save()
+            return instance if tags is None else self._save_tags(instance, tags)
+
+    return data, AdoptingModuleSerializer
+
+
 def _create_or_find_instance(data: dict, object_type: str, serializer_class, request,
                              warnings: list | None = None):
     """
@@ -1243,11 +1328,19 @@ def _create_or_find_instance(data: dict, object_type: str, serializer_class, req
     and nothing upstream knows they are one object until this lookup resolves
     both to the same row. Whichever arrived second lands here and is dropped.
     """
-    serializer = serializer_class(data=data, context={"request": request})
+    create_data, recording = data, nullcontext()
+    if object_type == "dcim.module" and _module_adopts_ports(data):
+        create_data, serializer_class = _adopting_module_serializer(data, serializer_class)
+        recording = record_adopted_ports()
+    serializer = serializer_class(data=create_data, context={"request": request})
     try:
         serializer.is_valid(raise_exception=True)
-        with transaction.atomic():
+        with transaction.atomic(), recording:
             return serializer.save()
+    except DjangoValidationError as e:
+        # Raised by the save itself: NetBox validates a module's bridged and
+        # channelized ports only once the module exists.
+        raise ValidationError(as_serializer_error(e))
     except (ValidationError, IntegrityError) as e:
         instance = _find_existing_object_or_none(data, object_type)
         if not instance:

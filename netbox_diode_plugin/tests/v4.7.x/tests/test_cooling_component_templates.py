@@ -13,6 +13,8 @@ from dcim.models import (
     Device,
     DeviceType,
     Manufacturer,
+    ModuleBay,
+    ModuleType,
 )
 
 from .test_api_apply_change_set import BaseApplyChangeSet
@@ -141,3 +143,22 @@ class CoolingComponentTemplateTestCase(BaseApplyChangeSet):
                          self._outflow_data(device.id, intake.id)),
         ))
         self._assert_ingested(device)
+
+    def test_a_module_adopts_the_cooling_components_the_device_has(self):
+        """A module type's cooling templates name ports the device may already have."""
+        module_type = ModuleType.objects.create(
+            manufacturer=self.device_type.manufacturer, model="Module with Cooling Templates")
+        CoolingIntakeTemplate.objects.create(module_type=module_type, name="in{module}")
+        CoolingOutflowTemplate.objects.create(module_type=module_type, name="out{module}")
+        self.send_request(self._payload(self._device_change()))
+        device = Device.objects.get(name="Cooled Device")
+        bay = ModuleBay.objects.create(device=device, name="bay 1", position="1")
+        intake = CoolingIntake.objects.create(device=device, name="in1", description="discovered")
+        outflow = CoolingOutflow.objects.create(device=device, name="out1", description="discovered")
+        self.send_request(self._payload(self._create("dcim.module", "module-1", {
+            "device": device.id, "module_bay": bay.id, "module_type": module_type.id, "status": "active",
+        })))
+        for component in (intake, outflow):
+            component.refresh_from_db()
+            self.assertEqual(component.module.module_bay, bay)
+            self.assertEqual(component.description, "discovered")
