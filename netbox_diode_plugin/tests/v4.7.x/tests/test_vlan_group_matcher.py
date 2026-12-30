@@ -45,6 +45,22 @@ class GroupScopedVLANMatcherTests(TestCase):
         )
         self.assertEqual(found, self.vlan_a)
 
+    def test_dict_group_ref_not_found_returns_none(self):
+        """Nested dict group ref that does not exist yet must return None."""
+        found = find_existing_object(
+            {"vid": 100, "name": "CORP_DATA", "group": {"name": "Does Not Exist"}},
+            "ipam.vlan",
+        )
+        self.assertIsNone(found)
+
+    def test_dict_group_ref_non_identifying_fields_returns_none(self):
+        """Nested dict group ref with no identifying fields must return None."""
+        found = find_existing_object(
+            {"vid": 100, "name": "CORP_DATA", "group": {"description": "unmatched desc"}},
+            "ipam.vlan",
+        )
+        self.assertIsNone(found)
+
     def test_cache_key_distinguishes_dict_group_refs(self):
         """BUG #624 (part 2a): different nested dict group refs must not share a cache key."""
         key_a = _find_obj_cache_key(
