@@ -227,6 +227,52 @@ def snapshot_for_apply(instance):
     instance._prechange_snapshot = data
 
 
+# While a module is created that takes over ports its device already has: the
+# state each of those ports had, keyed by model and pk. None at any other time.
+_adopted_ports: ContextVar = ContextVar("diode_adopted_ports", default=None)
+
+
+@contextmanager
+def record_adopted_ports():
+    """Give every port NetBox links to a module in this context a prechange snapshot."""
+    token = _adopted_ports.set({})
+    try:
+        yield
+    finally:
+        _adopted_ports.reset(token)
+
+
+def _snapshot_adopted_port(port, adopted, linked):
+    """
+    Record the state an adopted port had before NetBox saved it.
+
+    Before NetBox 4.7 Module.save() signals the ports it adopts without a
+    snapshot, so each is logged as changed in every field: merging or syncing a
+    branch then overwrites edits made to the port on the other side, and
+    branching for NetBox 4.4 fails on the missing state. NetBox 4.7 takes one,
+    which is kept unless a buffer is active: it then lacks tags and m2m fields.
+
+    The save that links a port wrote nothing else, and an adopted port had no
+    module before. NetBox saves the port again, freshly read, when the module
+    type also bridges it or gives it a parent. A buffer keeps one entry for all
+    of these saves, so that entry starts from the state before the first.
+    """
+    key = (type(port), port.pk)
+    buffering = _apply_change_buffer.get() is not None
+    keep = hasattr(port, "_prechange_snapshot") and not buffering
+    if linked:
+        if not keep:
+            module, port.module = port.module, None
+            try:
+                snapshot_for_apply(port)
+            finally:
+                port.module = module
+        adopted[key] = port._prechange_snapshot
+    elif key in adopted and not keep:
+        before = adopted[key]
+        port._prechange_snapshot = before if buffering else {**before, "module": port.module_id}
+
+
 def _classify_signal(instance, kwargs):
     """
     Mirror of NetBox's event-type / m2m-flag detection.
@@ -258,6 +304,10 @@ def _buffered_handler(sender, instance, **kwargs):
     captures the would-be ObjectChange in the buffer rather than
     saving it.
     """
+    adopted = _adopted_ports.get()
+    if adopted is not None:
+        _snapshot_adopted_port(instance, adopted, linked="module" in (kwargs.get("update_fields") or ()))
+
     buffer = _apply_change_buffer.get()
     if buffer is None:
         return _previous_handler(sender, instance, **kwargs)
