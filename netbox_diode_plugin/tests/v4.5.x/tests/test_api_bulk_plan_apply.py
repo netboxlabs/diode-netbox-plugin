@@ -8,10 +8,14 @@ from unittest import mock
 from uuid import uuid4
 
 from dcim.models import Device, MACAddress, Site, VirtualChassis
+from extras.models import Tag
+from ipam.models import ASN, RIR
 from rest_framework import status
 from utilities.testing import APITestCase
 
+from netbox_diode_plugin.api import differ, matcher
 from netbox_diode_plugin.api.authentication import DiodeOAuth2Authentication
+from netbox_diode_plugin.api.supported_models import extract_supported_models
 from netbox_diode_plugin.plugin_config import get_diode_user
 
 logger = logging.getLogger(__name__)
@@ -138,6 +142,84 @@ class BulkPlanApplyTestCase(APITestCase):
         self.assertEqual(len(cs["changes"]), 0)
 
     # --- Plan failures short-circuit apply ---
+
+    # --- One object written more than once in a batch ---
+
+    def _send_sites(self, *sites):
+        """Send several states of the existing site in one batch; return the site as stored."""
+        response = self.send_request({"entities": [
+            {
+                "id": f"entity-{n}",
+                "object_type": "dcim.site",
+                "entity": {"site": {"name": "Existing Site", "slug": "existing-site", **fields}},
+            }
+            for n, fields in enumerate(sites)
+        ]})
+        for result in response.json()["results"]:
+            self.assertIsNone(result.get("errors"))
+        self.site.refresh_from_db()
+        return self.site
+
+    def test_a_value_changed_back_within_a_batch_is_stored(self):
+        """The last entity wins, also when it restores the value the batch started from."""
+        site = self._send_sites({"comments": "changed"}, {"comments": "original comments"})
+        self.assertEqual(site.comments, "original comments")
+
+    def test_tags_from_two_entities_of_a_batch_are_both_kept(self):
+        """The second entity adds to the tags the first one stored."""
+        for name in ("first", "second"):
+            Tag.objects.create(name=name, slug=name)
+        site = self._send_sites({"tags": [{"name": "first"}]}, {"tags": [{"name": "second"}]})
+        self.assertEqual(sorted(tag.name for tag in site.tags.all()), ["first", "second"])
+
+    def test_a_link_removed_from_its_other_side_within_a_batch_is_restored(self):
+        """ASNs and sites are linked from either side, so a write to one changes the other as well."""
+        if "sites" not in extract_supported_models()["ipam.asn"]["fields"]:
+            self.skipTest("Diode writes the sites of an ASN from NetBox 4.5 on")
+        rir = RIR.objects.create(name="RIR", slug="rir")
+        asns = [ASN.objects.create(asn=number, rir=rir) for number in (64512, 64513)]
+        Site.objects.create(name="Other Site", slug="other-site")
+
+        def asn(number, *slugs):
+            sites = [{"name": slug.replace("-", " ").title(), "slug": slug} for slug in slugs]
+            return {"asn": number, "rir": {"name": "RIR", "slug": "rir"}, **({"sites": sites} if sites else {})}
+
+        def site(number):
+            return {"name": "Existing Site", "slug": "existing-site", "asns": [asn(number)]}
+
+        batches = {
+            "from the ASN": [{"site": site(64512)}, {"asn": asn(64512, "other-site")}, {"site": site(64512)}],
+            "from the site": [
+                {"asn": asn(64512, "existing-site")}, {"site": site(64513)}, {"asn": asn(64512, "existing-site")},
+            ],
+        }
+        for label, batch in batches.items():
+            with self.subTest(label):
+                asns[0].sites.set([self.site])
+                asns[1].sites.set([])
+                response = self.send_request({"entities": [
+                    {"id": str(n), "object_type": "ipam.asn" if "asn" in entity else "dcim.site", "entity": entity}
+                    for n, entity in enumerate(batch)
+                ]})
+                for result in response.json()["results"]:
+                    self.assertIsNone(result.get("errors"))
+                self.assertIn(asns[0], self.site.asns.all())
+
+    def test_a_write_drops_only_the_written_row_from_the_batch_caches(self):
+        """Rows a batch keeps naming without changing them are still read once."""
+        other = Site.objects.create(name="Other Site", slug="other-site")
+        obj_token = matcher.enter_request_obj_cache()
+        prechange_token = differ.enter_prechange_cache()
+        try:
+            for slug in ("existing-site", "other-site"):
+                differ.prechange_data_from_instance(
+                    matcher.find_existing_object({"slug": slug}, "dcim.site"))
+            self.site.save()
+            self.assertEqual(list(matcher._request_obj_cache.get().values()), [other])
+            self.assertEqual([key[-1] for key in differ._prechange_cache.get()], [other.pk])
+        finally:
+            differ.exit_prechange_cache(prechange_token)
+            matcher.exit_request_obj_cache(obj_token)
 
     def test_plan_failure_missing_entity_field(self):
         """Missing entity field returns plan error per-entity; batch returns 207."""
