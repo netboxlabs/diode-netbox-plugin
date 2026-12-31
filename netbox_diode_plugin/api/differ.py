@@ -12,6 +12,7 @@ from collections import defaultdict
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import IntegerField, Value
+from django.db.models.signals import m2m_changed, post_save
 from extras.choices import CustomFieldTypeChoices
 from extras.models import Tag
 from netbox.plugins import get_plugin_config
@@ -30,7 +31,7 @@ from .common import (
     sort_ints_first,
 )
 from .field_policy import normalize_changeset
-from .matcher import _get_active_branch_schema
+from .matcher import _get_active_branch_schema, forget_written_row
 from .plugin_utils import get_primary_value, legal_fields
 from .profile import profiled
 from .supported_models import extract_supported_models
@@ -52,6 +53,31 @@ def exit_prechange_cache(token):
     _prechange_cache.reset(token)
 
 
+def _prechange_cache_key(instance) -> tuple:
+    return _get_active_branch_schema(), instance._meta.label_lower, instance.pk
+
+
+def _forget_written_row(sender, instance, created=False, **kwargs):
+    """
+    Drop what this request cached about a row whenever the row is written.
+
+    A bulk request plans and applies many entities under one cache. Planned
+    against a row as it was before the batch wrote it, a later entity would
+    look unchanged when it restores the old value, and would be merged with the
+    old tags. A signal also sees the rows NetBox writes on its own, which no
+    change in the batch names.
+    """
+    cache = _prechange_cache.get(None)
+    if cache is None or created:
+        return
+    cache.pop(_prechange_cache_key(instance), None)
+    forget_written_row(instance)
+
+
+post_save.connect(_forget_written_row)
+m2m_changed.connect(_forget_written_row)
+
+
 @profiled("prechange_data")
 def prechange_data_from_instance(instance) -> dict: # noqa: C901
     """Convert model instance data to a dictionary format for comparison."""
@@ -65,7 +91,7 @@ def prechange_data_from_instance(instance) -> dict: # noqa: C901
 
     cache = _prechange_cache.get(None)
     if cache is not None:
-        cache_key = (_get_active_branch_schema(), object_type, instance.pk)
+        cache_key = _prechange_cache_key(instance)
         cached = cache.get(cache_key)
         if cached is not None:
             return copy.deepcopy(cached)

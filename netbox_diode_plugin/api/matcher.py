@@ -40,7 +40,8 @@ def enter_request_obj_cache():
     Only positive (found-instance) results are stored. A miss is left
     uncached so that subsequent lookups against the same key correctly
     pick up a row another worker (or this request's apply phase) has
-    inserted in the meantime. This is what makes the cache safe to share
+    inserted in the meantime. A row is dropped when this request writes it
+    (forget_written_row). This is what makes the cache safe to share
     across plan and apply phases within the same request.
     """
     return _request_obj_cache.set({})
@@ -49,6 +50,15 @@ def enter_request_obj_cache():
 def exit_request_obj_cache(token):
     """Deactivate the request-scoped object lookup cache."""
     _request_obj_cache.reset(token)
+
+
+def forget_written_row(instance) -> None:
+    """Drop the request-cached answers that are this row, which was just written."""
+    req_cache = _request_obj_cache.get(None)
+    if not req_cache:
+        return
+    for key in [key for key, row in req_cache.items() if row.pk == instance.pk and row == instance]:
+        del req_cache[key]
 
 
 def _get_find_obj_cache_ttl() -> int:
