@@ -184,13 +184,35 @@ class ModuleAdoptsExistingPortsTestCase(APITestCase):
             "module_type": ModuleType.objects.get(model="nested").pk,
         }))
 
-    def _assert_only_the_module_changed(self, port):
-        change = ObjectChange.objects.get(changed_object_id=port.pk, changed_object_type__model="interface")
-        before, after = change.prechange_data, change.postchange_data
-        self.assertIsNotNone(before)
-        self.assertEqual(before["tags"], ["mp-tag"])
-        self.assertEqual({k for k in after if before.get(k) != after[k]} - {"last_updated"}, {"module"})
-        self.assertIsNone(before["module"])
+    def _tagged_port(self):
+        port = self._interface("A1")
+        port.tags.add(Tag.objects.create(name="mp-tag", slug="mp-tag"))
+        return port
+
+    def _bridged_type(self):
+        """A module type whose first port is bridged to its second."""
+        module_type = self._module_type("bridged", ports=("{module}1", "{module}2"))
+        first, second = InterfaceTemplate.objects.filter(module_type=module_type).order_by("name")
+        InterfaceTemplate.objects.filter(pk=first.pk).update(bridge=second)
+
+    def _buffered(self, *entities):
+        """Send with apply_buffer_change_logging on, which writes the changelog itself."""
+        with mock.patch.object(change_log_buffer, "get_plugin_config", return_value=True), \
+             self.captureOnCommitCallbacks(execute=True):
+            self._send_ok(*entities)
+
+    def _assert_logged(self, port, *changed):
+        """The port's changelog entries, oldest first, each say that only these fields changed."""
+        entries = ObjectChange.objects.filter(
+            changed_object_id=port.pk, changed_object_type__model="interface").order_by("pk")
+        logged = []
+        for entry in entries:
+            before, after = entry.prechange_data, entry.postchange_data
+            self.assertIsNotNone(before)
+            self.assertEqual(before["tags"], ["mp-tag"])
+            logged.append({k for k in after if before.get(k) != after[k]} - {"last_updated"})
+        self.assertEqual(logged, list(changed))
+        self.assertIsNone(entries[0].prechange_data["module"])
 
     def test_the_changelog_says_only_the_module_changed(self):
         """
@@ -199,19 +221,29 @@ class ModuleAdoptsExistingPortsTestCase(APITestCase):
         A port logged without one reads as changed in every field, and
         branching then overwrites edits made to it elsewhere.
         """
-        port = self._interface("A1")
-        port.tags.add(Tag.objects.create(name="mp-tag", slug="mp-tag"))
+        port = self._tagged_port()
         self._send_ok(("module", self._module("ports")))
-        self._assert_only_the_module_changed(port)
+        self._assert_logged(port, {"module"})
 
     def test_the_buffered_changelog_says_only_the_module_changed(self):
-        """The same with apply_buffer_change_logging on, which writes the entries itself."""
-        port = self._interface("A1")
-        port.tags.add(Tag.objects.create(name="mp-tag", slug="mp-tag"))
-        with mock.patch.object(change_log_buffer, "get_plugin_config", return_value=True), \
-             self.captureOnCommitCallbacks(execute=True):
-            self._send_ok(("module", self._module("ports")))
-        self._assert_only_the_module_changed(port)
+        """The same with apply_buffer_change_logging on."""
+        port = self._tagged_port()
+        self._buffered(("module", self._module("ports")))
+        self._assert_logged(port, {"module"})
+
+    def test_the_changelog_of_a_port_the_module_also_bridges(self):
+        """NetBox saves such a port a second time, which is logged as a change of the bridge alone."""
+        self._bridged_type()
+        port = self._tagged_port()
+        self._send_ok(("module", self._module("bridged")))
+        self._assert_logged(port, {"module"}, {"bridge"})
+
+    def test_the_buffered_changelog_of_a_port_the_module_also_bridges(self):
+        """The buffer keeps one entry for both saves, starting from the state before the first."""
+        self._bridged_type()
+        port = self._tagged_port()
+        self._buffered(("module", self._module("bridged")))
+        self._assert_logged(port, {"module", "bridge"})
 
     def test_a_port_netbox_rejects_after_adopting_it_is_an_error_not_a_crash(self):
         """NetBox validates a bridged port after saving the module; the entity fails, not the request."""
