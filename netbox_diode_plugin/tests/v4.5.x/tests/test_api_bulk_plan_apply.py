@@ -9,11 +9,13 @@ from uuid import uuid4
 
 from dcim.models import Device, MACAddress, Site, VirtualChassis
 from extras.models import Tag
+from ipam.models import ASN, RIR
 from rest_framework import status
 from utilities.testing import APITestCase
 
 from netbox_diode_plugin.api import differ, matcher
 from netbox_diode_plugin.api.authentication import DiodeOAuth2Authentication
+from netbox_diode_plugin.api.supported_models import extract_supported_models
 from netbox_diode_plugin.plugin_config import get_diode_user
 
 logger = logging.getLogger(__name__)
@@ -169,6 +171,39 @@ class BulkPlanApplyTestCase(APITestCase):
             Tag.objects.create(name=name, slug=name)
         site = self._send_sites({"tags": [{"name": "first"}]}, {"tags": [{"name": "second"}]})
         self.assertEqual(sorted(tag.name for tag in site.tags.all()), ["first", "second"])
+
+    def test_a_link_removed_from_its_other_side_within_a_batch_is_restored(self):
+        """ASNs and sites are linked from either side, so a write to one changes the other as well."""
+        if "sites" not in extract_supported_models()["ipam.asn"]["fields"]:
+            self.skipTest("Diode writes the sites of an ASN from NetBox 4.5 on")
+        rir = RIR.objects.create(name="RIR", slug="rir")
+        asns = [ASN.objects.create(asn=number, rir=rir) for number in (64512, 64513)]
+        Site.objects.create(name="Other Site", slug="other-site")
+
+        def asn(number, *slugs):
+            sites = [{"name": slug.replace("-", " ").title(), "slug": slug} for slug in slugs]
+            return {"asn": number, "rir": {"name": "RIR", "slug": "rir"}, **({"sites": sites} if sites else {})}
+
+        def site(number):
+            return {"name": "Existing Site", "slug": "existing-site", "asns": [asn(number)]}
+
+        batches = {
+            "from the ASN": [{"site": site(64512)}, {"asn": asn(64512, "other-site")}, {"site": site(64512)}],
+            "from the site": [
+                {"asn": asn(64512, "existing-site")}, {"site": site(64513)}, {"asn": asn(64512, "existing-site")},
+            ],
+        }
+        for label, batch in batches.items():
+            with self.subTest(label):
+                asns[0].sites.set([self.site])
+                asns[1].sites.set([])
+                response = self.send_request({"entities": [
+                    {"id": str(n), "object_type": "ipam.asn" if "asn" in entity else "dcim.site", "entity": entity}
+                    for n, entity in enumerate(batch)
+                ]})
+                for result in response.json()["results"]:
+                    self.assertIsNone(result.get("errors"))
+                self.assertIn(asns[0], self.site.asns.all())
 
     def test_a_write_drops_only_the_written_row_from_the_batch_caches(self):
         """Rows a batch keeps naming without changing them are still read once."""

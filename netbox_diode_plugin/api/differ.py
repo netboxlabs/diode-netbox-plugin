@@ -53,8 +53,21 @@ def exit_prechange_cache(token):
     _prechange_cache.reset(token)
 
 
-def _prechange_cache_key(instance) -> tuple:
-    return _get_active_branch_schema(), instance._meta.label_lower, instance.pk
+def _prechange_cache_key(model, pk) -> tuple:
+    return _get_active_branch_schema(), model._meta.label_lower, pk
+
+
+@functools.cache
+def _written_from_both_sides(through) -> bool:
+    """Whether Diode writes this many-to-many relation from either of its models, as it does for ASNs and sites."""
+    model = through._meta.auto_created
+    if not model:
+        return False
+    field = next(f for f in model._meta.local_many_to_many if f.remote_field.through is through)
+    return (
+        field.name in legal_fields(model)
+        and field.remote_field.get_accessor_name() in legal_fields(field.related_model)
+    )
 
 
 def _forget_written_row(sender, instance, created=False, **kwargs):
@@ -66,12 +79,19 @@ def _forget_written_row(sender, instance, created=False, **kwargs):
     look unchanged when it restores the old value, and would be merged with the
     old tags. A signal also sees the rows NetBox writes on its own, which no
     change in the batch names.
+
+    A many-to-many write changes the rows on its other side too. They are only
+    dropped where Diode reads the relation from there: dropping the VLANs of
+    every port would have a batch read them again for each one.
     """
     cache = _prechange_cache.get(None)
     if cache is None or created:
         return
-    cache.pop(_prechange_cache_key(instance), None)
+    cache.pop(_prechange_cache_key(instance, instance.pk), None)
     forget_written_row(instance)
+    if (linked := kwargs.get("pk_set")) and _written_from_both_sides(sender):
+        for pk in linked:
+            cache.pop(_prechange_cache_key(kwargs["model"], pk), None)
 
 
 post_save.connect(_forget_written_row)
@@ -91,7 +111,7 @@ def prechange_data_from_instance(instance) -> dict: # noqa: C901
 
     cache = _prechange_cache.get(None)
     if cache is not None:
-        cache_key = _prechange_cache_key(instance)
+        cache_key = _prechange_cache_key(instance, instance.pk)
         cached = cache.get(cache_key)
         if cached is not None:
             return copy.deepcopy(cached)
